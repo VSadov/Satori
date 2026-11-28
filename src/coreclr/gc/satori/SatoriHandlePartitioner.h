@@ -38,7 +38,10 @@ class SatoriHandlePartitioner
 public:
     static void Initialize()
     {
-        s_partitionCount = SatoriUtil::HandlePartitionsCount();
+        // A partition for every processor, as there is a handle table for every processor (see getNumberOfSlots).
+        // Threads create handles in the table of their current processor, so handle allocations on different
+        // processors do not contend in a shared handle cache. DOTNET_GCHeapCount does not apply.
+        s_partitionCount = (int)GCToOSInterface::GetTotalProcessorCount();
         s_scanTickets = new (nothrow) uint8_t[s_partitionCount]{};
     }
 
