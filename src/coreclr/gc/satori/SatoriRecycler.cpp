@@ -1196,6 +1196,8 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             m_ccDhState = CC_DH_STATE_IDLE;
             // Publish the ticket before a helper can start cleaning.
             VolatileStore((int*)&m_concurrentCleaningState, (int)CC_CLEAN_STATE_CLEANING);
+            // the helpers that could not help while we waited for them have left. There is work for them now.
+            MaybeAskForHelp();
         }
     }
 
@@ -1252,6 +1254,12 @@ bool SatoriRecycler::HelpOnce(bool waitForGC)
             if (moreWork)
             {
                 m_noWorkSince = minipal_hires_ticks();
+
+                // We leave after a short quantum. If we leave work to share, make sure a worker comes for it.
+                if (!m_workList->IsEmpty())
+                {
+                    MaybeAskForHelp();
+                }
             }
             else
             {
@@ -1298,26 +1306,81 @@ bool SatoriRecycler::HelpOnce(bool waitForGC)
     return moreWork;
 }
 
+// Concurrent work is shared through the work list and the helpers that make work available invite
+// others (see the callers of MaybeAskForHelp). Thus a worker that finds work keeps working here and
+// invites another worker only when it sees work to share, and a worker that cannot help now leaves.
+// It will be invited when there is work again.
+// The concurrent phase ends when helping sees no work for a while, so while the phase lasts, one
+// worker that finds no work stays and polls - until there is work again or the phase is over.
 void SatoriRecycler::ConcurrentWorkerFn()
 {
-    // workers have deadline too, just to come here and check the stage.
-    while (m_gcState == GC_STATE_CONCURRENT)
+    // Serve only the GC that we joined. This thread could run the blocking stage of this GC
+    // when it sees the concurrent work done, and another GC could start right after that.
+    size_t gcStartSequence = VolatileLoad(&m_gcStartSequence);
+    bool polling = false;
+
+    while (m_gcState == GC_STATE_CONCURRENT && VolatileLoad(&m_gcStartSequence) == gcStartSequence)
     {
         if (HelpOnceCore(/*minQuantum*/ false))
         {
             m_noWorkSince = minipal_hires_ticks();
+
+            // Nobody can help while we wait for helpers to leave before cleaning.
+            // The helper that leaves last starts cleaning and invites helpers.
+            int cleaningState = m_concurrentCleaningState;
+            if (cleaningState == CC_CLEAN_STATE_WAIT_FOR_HELPERS ||
+                cleaningState == CC_CLEAN_STATE_SETTING_UP)
+            {
+                break;
+            }
+
+            if (!m_workList->IsEmpty())
+            {
+                MaybeAskForHelp();
+            }
+            else if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
+            {
+                // We have marked the stacks that we could claim. The thread that suspended EE
+                // invites helpers when it restarts EE, if marking stacks left work behind.
+                break;
+            }
+
+            continue;
         }
-        else if (m_concurrentCleaningState == CC_CLEAN_STATE_NOT_READY)
+
+        if (m_concurrentCleaningState == CC_CLEAN_STATE_NOT_READY)
         {
             // we saw no work available and may not be coming soon, so will exit.
             // if more work is generated we will be invited back.
             break;
         }
 
-        // past CC_CLEAN_STATE_NOT_READY stage we spin while GC_STATE_CONCURRENT - to check
-        // for more work or for completion condition.
-        MaybeAskForHelp();
-        break;
+        // Past CC_CLEAN_STATE_NOT_READY stage somebody needs to check for more work and for the completion
+        // condition while GC_STATE_CONCURRENT. One worker is enough for that.
+        if (!polling)
+        {
+            if (m_ccPollingWorker ||
+                Interlocked::CompareExchange(&m_ccPollingWorker, 1, 0) != 0)
+            {
+                break;
+            }
+
+            polling = true;
+        }
+
+        // The completion needs at least 62.5 usec without work, so a few microseconds between checks is often enough.
+        // Let a ready thread run meanwhile, if there is one on this CPU. App threads may need the CPU more than we do.
+        GCToOSInterface::YieldThread(0);
+        int64_t pollDeadline = minipal_hires_ticks() + m_osTicksPerMicro * 4;
+        while (m_gcState == GC_STATE_CONCURRENT && minipal_hires_ticks() < pollDeadline)
+        {
+            YieldProcessor();
+        }
+    }
+
+    if (polling)
+    {
+        VolatileStore((int*)&m_ccPollingWorker, 0);
     }
 }
 
@@ -1485,6 +1548,13 @@ bool SatoriRecycler::BlockingMarkForConcurrent(int* pPriority)
         UpdateGcCounters(blockingStart);
 
         GCToEEInterface::RestartEE(false);
+
+        // Helpers leave when they have marked the stacks that they could claim.
+        // Invite them back if the roots that we found are still waiting to be marked through.
+        if (!m_workList->IsEmpty())
+        {
+            MaybeAskForHelp();
+        }
 
         // Not restoring the priority yet. The cleaning cannot start while we count as a helper, and the app threads
         // that were just restarted would preempt us, often for a scheduler quantum.
