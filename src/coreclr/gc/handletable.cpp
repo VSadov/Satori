@@ -614,9 +614,11 @@ void HndWriteBarrierWorker(OBJECTHANDLE handle, _UNCHECKED_OBJECTREF value)
             // made their new clumps young, the clumps would be scanned by every GC until then.
             // So a clump that was never used takes the age of the first object stored in it.
             // If another store takes it first, the clump is young or old, which is right either way.
+            // The exchange is atomic so that it cannot overwrite a racing young store. It needs no
+            // ordering: it publishes nothing, and to GC scans a never-used clump is already old.
             if (clumpAge == 0xFF)
             {
-                Interlocked::CompareExchange(pClumpAge, (uint8_t)max_generation, (uint8_t)0xFF);
+                Interlocked::CompareExchangeUnordered(pClumpAge, (uint8_t)max_generation, (uint8_t)0xFF);
             }
 
             return;
