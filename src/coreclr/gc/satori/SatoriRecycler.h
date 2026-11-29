@@ -720,8 +720,8 @@ private:
     bool DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, int64_t deadline);
 
     bool HasDirtyCards();
-    bool CleanCardsConcurrent(int64_t deadline);
-    template <bool recording>
+    bool CleanCardsConcurrent(int64_t deadline, bool claiming = true);
+    template <bool recording, bool claiming>
     bool CleanCardsConcurrentCore(int64_t deadline);
     void CleanCards();
     template <bool recording>
