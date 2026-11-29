@@ -336,6 +336,9 @@ private:
 
     volatile int m_ccHelpersNum;
 
+    // set while a worker polls for more concurrent work or for the end of the concurrent phase
+    volatile int m_ccPollingWorker;
+
     int m_syncBlockCacheScanDone;
 
     int m_condemnedGeneration;
@@ -444,6 +447,8 @@ private:
     volatile int m_workerWoken;
     volatile int m_activeWorkers;
     volatile int m_totalWorkers;
+    // Workers that spin waiting for the gate. While there are some, an invite does not need to wake a sleeping worker.
+    volatile int m_spinningWorkers;
 
     void(SatoriRecycler::* volatile m_activeWorkerFn)();
 

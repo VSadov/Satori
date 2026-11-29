@@ -203,6 +203,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_workerWoken = 0;
     m_activeWorkers= 0;
     m_totalWorkers = 0;
+    m_spinningWorkers = 0;
 
     m_noWorkSince = 0;
 
@@ -325,6 +326,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_ccStackMarkState = CC_MARK_STATE_NONE;
     m_ccStackMarkingThreadsNum = 0;
     m_reusableFilterThreadsNum = 0;
+    m_ccPollingWorker = 0;
 #if _DEBUG
     m_conservativeScans = 0;
 #endif
@@ -398,6 +400,9 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
             int64_t limit = lastTick + ticksPerMicro * spinUs;
 
+            // While we count as spinning, invites do not wake sleeping workers. We will take the gate.
+            Interlocked::Increment(&recycler->m_spinningWorkers);
+
             // We do not know how long YieldProcessor takes, it varies a lot between hardware.
             // Start with a short batch and keep doubling it, but only while batches take less than a microsecond.
             // After that the batch stays the same, so the clock is read about once per microsecond
@@ -414,6 +419,7 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                     if (recycler->m_gateSignaled &&
                         Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
                     {
+                        Interlocked::Decrement(&recycler->m_spinningWorkers);
                         goto released;
                     }
                 }
@@ -433,6 +439,16 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                 }
             }
             while (now < limit);
+
+            // An invite that saw us spinning did not wake anybody, so look at the gate once more after we stop counting.
+            // Both the decrement and signaling the gate are full fences, thus either we see the gate signaled here,
+            // or the inviter sees that we no longer spin and wakes a sleeping worker. (see AskForHelp)
+            Interlocked::Decrement(&recycler->m_spinningWorkers);
+            if (recycler->m_gateSignaled &&
+                Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
+            {
+                goto released;
+            }
 
             // Wait returns true if was woken up.
             if (!recycler->m_workerGate.TimedWait(10000))
@@ -1510,8 +1526,12 @@ void SatoriRecycler::AskForHelp()
     if (!m_gateSignaled && Interlocked::CompareExchange(&m_gateSignaled, 1, 0) == 0)
     {
         // we signaled the gate, but need to make sure a worker will see it, even if all workers have gone to sleep.
+        // A spinning worker will see it. Waking a sleeping one then would only make it spin and go back to sleep.
+        // NB: signaling the gate above is a full fence, and a spinning worker looks at the gate after it stops counting
+        //     as spinning, so either we see it spinning here or it sees the gate. (see WorkerThreadMainLoop)
         // if there is no pending wake, lets wake one thread.
-        if (!m_workerWoken && Interlocked::CompareExchange(&m_workerWoken, 1, 0) == 0)
+        if (m_spinningWorkers == 0 &&
+            !m_workerWoken && Interlocked::CompareExchange(&m_workerWoken, 1, 0) == 0)
         {
             // wake can fold with other wakes, but the presence of wake ensures that something will wake up and check for work.
             // except if a worker times out and exits, which is very rare, then we may have noone to wake.
