@@ -3595,12 +3595,13 @@ struct ConcurrentCardsRestart
     bool passDone;
 };
 
+// Concurrent marking through cards and both kinds of concurrent cleaning share the restart state, each with its own gcId.
+// A walk that finds the state of another walk starts over. Positions are not interchangeable: claiming advances the ticket
+// of a page once it is past all groups of the page, thus it must not continue from where cleaning without claiming stopped.
+// Starting over is rare. Marking is done before cleaning starts, and a thread switches between cleaning with and without
+// claiming only when GC workers join or leave.
 thread_local
 ConcurrentCardsRestart t_concurrentCardState;
-
-// a thread may clean both with and without claiming in the same GC, these do not share the restart state.
-thread_local
-ConcurrentCardsRestart t_concurrentCleaningState;
 
 bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
 {
@@ -3608,8 +3609,8 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
     bool revisit = false;
 
     // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
-    // Multiply by 2 to not intersect with concurrent card cleaner, which uses the same restart state.
-    int64_t gcId = m_gcCount[1] * 2;
+    // Multiply by 3 to not intersect with concurrent card cleaning, which uses the same restart state.
+    int64_t gcId = m_gcCount[1] * 3;
     ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
     if (pRestart->gcId != gcId)
     {
@@ -3842,9 +3843,10 @@ template <bool recording, bool claiming>
 bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
 {
     // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
-    // Multiply by 2 and add 1 to not intersect with concurrent marking, which uses the same restart state.
-    int64_t gcId = m_gcCount[1] * 2 + 1;
-    ConcurrentCardsRestart* pRestart = claiming ? &t_concurrentCardState : &t_concurrentCleaningState;
+    // Multiply by 3 and add 1 or 2 to not intersect with concurrent marking or with the other kind of cleaning,
+    // which use the same restart state.
+    int64_t gcId = m_gcCount[1] * 3 + (claiming ? 1 : 2);
+    ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
     if (pRestart->gcId != gcId)
     {
         pRestart->gcId = gcId;
