@@ -326,7 +326,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_ccStackMarkState = CC_MARK_STATE_NONE;
     m_ccStackMarkingThreadsNum = 0;
     m_reusableFilterThreadsNum = 0;
-    m_ccPollingWorker = 0;
+    m_ccPollingGc = 0;
 #if _DEBUG
     m_conservativeScans = 0;
 #endif
@@ -416,11 +416,17 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                 {
                     YieldProcessor();
 
-                    if (recycler->m_gateSignaled &&
-                        Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
+                    if (recycler->m_gateSignaled)
                     {
+                        // Stop counting as spinning before taking the gate. An invite that comes right after we take it
+                        // must not count on us to take it as well. (see AskForHelp)
                         Interlocked::Decrement(&recycler->m_spinningWorkers);
-                        goto released;
+                        if (Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
+                        {
+                            goto released;
+                        }
+
+                        Interlocked::Increment(&recycler->m_spinningWorkers);
                     }
                 }
 
@@ -1359,10 +1365,13 @@ void SatoriRecycler::ConcurrentWorkerFn()
 
         // Past CC_CLEAN_STATE_NOT_READY stage somebody needs to check for more work and for the completion
         // condition while GC_STATE_CONCURRENT. One worker is enough for that.
+        // NB: the poller of the previous GC may not have let go yet - it could be the thread that ran the blocking stage
+        //     of that GC. Thus a worker claims polling for the GC that it serves, not just a flag.
         if (!polling)
         {
-            if (m_ccPollingWorker ||
-                Interlocked::CompareExchange(&m_ccPollingWorker, 1, 0) != 0)
+            size_t pollingGc = m_ccPollingGc;
+            if (pollingGc == gcStartSequence ||
+                Interlocked::CompareExchange(&m_ccPollingGc, gcStartSequence, pollingGc) != pollingGc)
             {
                 break;
             }
@@ -1382,7 +1391,8 @@ void SatoriRecycler::ConcurrentWorkerFn()
 
     if (polling)
     {
-        VolatileStore((int*)&m_ccPollingWorker, 0);
+        // let go, unless a worker of a later GC has claimed polling already
+        Interlocked::CompareExchange(&m_ccPollingGc, (size_t)0, gcStartSequence);
     }
 }
 
@@ -1553,9 +1563,10 @@ bool SatoriRecycler::BlockingMarkForConcurrent(int* pPriority)
 
         // Helpers leave when they have marked the stacks that they could claim.
         // Invite them back if the roots that we found are still waiting to be marked through.
-        if (!m_workList->IsEmpty())
+        // NB: not MaybeAskForHelp - the helpers that are leaving may still count as active.
+        if (!m_workList->IsEmpty() && m_activeWorkerFn)
         {
-            MaybeAskForHelp();
+            AskForHelp();
         }
 
         // Not restoring the priority yet. The cleaning cannot start while we count as a helper, and the app threads
@@ -1628,9 +1639,11 @@ void SatoriRecycler::AskForHelp()
 
 // Like MaybeAskForHelp, but wakes all sleeping workers rather than one, when a lot of work becomes available
 // at once and workers joining one at a time would be too slow. Workers that find no work go back to sleep.
+// NB: this is a handoff - the workers that left because they could not help may still count as active,
+//     so unlike MaybeAskForHelp this does not skip the invite when the active workers seem to be enough.
 void SatoriRecycler::AskForHelpAll()
 {
-    if (m_activeWorkerFn && m_activeWorkers < MaxWorkers())
+    if (m_activeWorkerFn)
     {
         AskForHelp();
         m_workerGate.WakeAll();

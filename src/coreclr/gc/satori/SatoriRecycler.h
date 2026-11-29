@@ -336,8 +336,9 @@ private:
 
     volatile int m_ccHelpersNum;
 
-    // set while a worker polls for more concurrent work or for the end of the concurrent phase
-    volatile int m_ccPollingWorker;
+    // The start sequence of the GC whose concurrent phase a worker polls for more work and for the completion, or 0.
+    // (see ConcurrentWorkerFn)
+    volatile size_t m_ccPollingGc;
 
     int m_syncBlockCacheScanDone;
 
