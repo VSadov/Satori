@@ -1367,16 +1367,27 @@ void SatoriRecycler::ConcurrentWorkerFn()
         // condition while GC_STATE_CONCURRENT. One worker is enough for that.
         // NB: the poller of the previous GC may not have let go yet - it could be the thread that ran the blocking stage
         //     of that GC. Thus a worker claims polling for the GC that it serves, not just a flag.
+        //     GC start sequences only grow, so a claim for a later GC is never replaced with one for an earlier GC.
         if (!polling)
         {
             size_t pollingGc = m_ccPollingGc;
-            if (pollingGc == gcStartSequence ||
-                Interlocked::CompareExchange(&m_ccPollingGc, gcStartSequence, pollingGc) != pollingGc)
+            while (pollingGc < gcStartSequence && VolatileLoad(&m_gcStartSequence) == gcStartSequence)
+            {
+                size_t observed = Interlocked::CompareExchange(&m_ccPollingGc, gcStartSequence, pollingGc);
+                if (observed == pollingGc)
+                {
+                    polling = true;
+                    break;
+                }
+
+                // the previous poller let go, or another worker claimed polling. Look again.
+                pollingGc = observed;
+            }
+
+            if (!polling)
             {
                 break;
             }
-
-            polling = true;
         }
 
         // The completion needs at least 62.5 usec without work, so a few microseconds between checks is often enough.
