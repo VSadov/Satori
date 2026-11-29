@@ -678,6 +678,7 @@ private:
     int64_t HelpQuantumTimeStampTicks();
     int64_t HelpQuantumOsTicks();
     void AskForHelp();
+    void AskForHelpAll();
     void MaybeAskForHelpOnce(bool& askedForHelp);
     void RunWithHelp(void(SatoriRecycler::* method)());
     bool HelpOnceCore(bool minQuantum);

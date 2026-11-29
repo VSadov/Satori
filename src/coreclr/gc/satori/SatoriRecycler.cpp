@@ -1196,8 +1196,10 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             m_ccDhState = CC_DH_STATE_IDLE;
             // Publish the ticket before a helper can start cleaning.
             VolatileStore((int*)&m_concurrentCleaningState, (int)CC_CLEAN_STATE_CLEANING);
-            // the helpers that could not help while we waited for them have left. There is work for them now.
-            MaybeAskForHelp();
+            // The helpers that could not help while we waited for them have left and are likely asleep by now.
+            // App threads keep dirtying cards while we clean, so bring the workers in at once rather than one invite
+            // at a time. Those that find no work go back to sleep.
+            AskForHelpAll();
         }
     }
 
@@ -1621,6 +1623,17 @@ void SatoriRecycler::AskForHelp()
             Interlocked::Decrement(&m_totalWorkers);
             return;
         }
+    }
+}
+
+// Like MaybeAskForHelp, but wakes all sleeping workers rather than one, when a lot of work becomes available
+// at once and workers joining one at a time would be too slow. Workers that find no work go back to sleep.
+void SatoriRecycler::AskForHelpAll()
+{
+    if (m_activeWorkerFn && m_activeWorkers < MaxWorkers())
+    {
+        AskForHelp();
+        m_workerGate.WakeAll();
     }
 }
 
