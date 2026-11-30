@@ -2751,6 +2751,12 @@ bool SatoriRecycler::MarkDemotedInReusableConcurrent(int64_t deadline)
         return false;
     }
 
+    // Once prep has started, there is nothing to do here. Do not touch the count then - prep is polling it.
+    if (m_ccStackMarkState != CC_MARK_STATE_NONE)
+    {
+        return false;
+    }
+
     Interlocked::Increment(&m_reusableFilterThreadsNum);
 
     // Paired with prep: it publishes the state, then reads this count. Both sides fence
