@@ -1518,15 +1518,34 @@ bool SatoriRecycler::BlockingMarkForConcurrent(int* pPriority)
     {
         // The state is published by the CAS above, so filtering that starts from now on will
         // see it and do nothing. Wait for the ones already inside to leave before touching the
-        // queues. This is before suspending, so the wait is not a part of the pause.
+        // queues. A filterer leaves when its quantum runs out, after the region in hand, so the
+        // wait is normally short and is not a part of the pause.
+        // One that is still inside after 250 usec was likely preempted by app threads, which keep
+        // running until suspended. Suspend them to free the CPUs, then finish the wait.
+        int64_t spinDeadline = SatoriUtil::GetTimeStamp() + (m_timeStampTicksPerMilli >> 2);
+        int spins = 0;
         while (m_reusableFilterThreadsNum)
         {
             YieldProcessor();
+            if ((++spins & 127) == 0 && (SatoriUtil::GetTimeStamp() - spinDeadline) > 0)
+            {
+                break;
+            }
         }
 
         size_t blockingStart = minipal_hires_ticks();
         int priority = SatoriUtil::BoostCurrentThreadPriority();
         GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
+
+        // This thread may run at a raised priority now. Let a filterer that is ready on this CPU have it.
+        while (m_reusableFilterThreadsNum)
+        {
+            YieldProcessor();
+            if ((++spins & 127) == 0)
+            {
+                GCToOSInterface::YieldThread(0);
+            }
+        }
 
         // The barrier became concurrent while EE was running. EE is suspended now anyway, so let it switch to
         // barrier code that assumes concurrent marking rather than checks the barrier state.
