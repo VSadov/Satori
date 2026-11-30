@@ -3586,7 +3586,8 @@ int64_t SatoriRecycler::GlobalGcIndex()
 
 struct ConcurrentCardsRestart
 {
-    int64_t gcId;
+    // which GC and which kind of walk the state belongs to
+    int64_t walkId;
     SatoriPage* page;
     size_t ii;
     size_t rndOffset;
@@ -3595,7 +3596,7 @@ struct ConcurrentCardsRestart
     bool passDone;
 };
 
-// Concurrent marking through cards and both kinds of concurrent cleaning share the restart state, each with its own gcId.
+// Concurrent marking through cards and both kinds of concurrent cleaning share the restart state, each with its own walkId.
 // A walk that finds the state of another walk starts over. Positions are not interchangeable: claiming advances the ticket
 // of a page once it is past all groups of the page, thus it must not continue from where cleaning without claiming stopped.
 // Starting over is rare. Marking is done before cleaning starts, and a thread switches between cleaning with and without
@@ -3610,14 +3611,14 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
 
     // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
     // Multiply by 3 to not intersect with concurrent card cleaning, which uses the same restart state.
-    int64_t gcId = m_gcCount[1] * 3;
+    int64_t walkId = m_gcCount[1] * 3;
     ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
-    if (pRestart->gcId != gcId)
+    if (pRestart->walkId != walkId)
     {
-        pRestart->gcId = gcId;
+        pRestart->walkId = walkId;
         pRestart->page = nullptr;
         pRestart->ii = 0;
-        pRestart->rndOffset = ThreadSpecificNumber(gcId);
+        pRestart->rndOffset = ThreadSpecificNumber(walkId);
     }
 
     m_heap->ForEachPageUntil(
@@ -3845,14 +3846,14 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
     // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
     // Multiply by 3 and add 1 or 2 to not intersect with concurrent marking or with the other kind of cleaning,
     // which use the same restart state.
-    int64_t gcId = m_gcCount[1] * 3 + (claiming ? 1 : 2);
+    int64_t walkId = m_gcCount[1] * 3 + (claiming ? 1 : 2);
     ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
-    if (pRestart->gcId != gcId)
+    if (pRestart->walkId != walkId)
     {
-        pRestart->gcId = gcId;
+        pRestart->walkId = walkId;
         pRestart->page = nullptr;
         pRestart->ii = 0;
-        pRestart->rndOffset = ThreadSpecificNumber(gcId);
+        pRestart->rndOffset = ThreadSpecificNumber(walkId);
         pRestart->j = 0;
         pRestart->passDone = false;
     }
