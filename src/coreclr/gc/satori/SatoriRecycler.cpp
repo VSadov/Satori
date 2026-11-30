@@ -1398,7 +1398,15 @@ void SatoriRecycler::ConcurrentWorkerFn()
 
         // The completion needs at least 62.5 usec without work, so a few microseconds between checks is often enough.
         // Let a ready thread run meanwhile, if there is one on this CPU. App threads may need the CPU more than we do.
+        // We may not get the CPU back for a whole quantum then, so do not count as active while we yield - if another
+        // thread starts the blocking stage meanwhile, the blocking stage waits for the active workers to leave.
+        // NB: the blocking stage changes the GC state before it waits for active workers, and we look at the state after
+        //     we count as active again. Both sides have full fences in between, thus either the blocking stage waits for us,
+        //     or we see the state change and leave without helping.
+        Interlocked::Decrement(&m_activeWorkers);
         GCToOSInterface::YieldThread(0);
+        Interlocked::Increment(&m_activeWorkers);
+
         int64_t pollDeadline = minipal_hires_ticks() + m_osTicksPerMicro * 4;
         while (m_gcState == GC_STATE_CONCURRENT && minipal_hires_ticks() < pollDeadline)
         {
