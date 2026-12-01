@@ -32,6 +32,7 @@
 #include "SatoriRegionQueue.h"
 #include "SatoriWorkList.h"
 #include "SatoriGate.h"
+#include "SatoriTrimmer.h"
 
 class SatoriHeap;
 class SatoriTrimmer;
@@ -97,7 +98,7 @@ public:
     void AssertTrimmerInactiveForMarker();
 #endif
 
-    void Initialize(SatoriHeap* heap);
+    bool Initialize(SatoriHeap* heap);
 
     void AddEphemeralRegion(SatoriRegion* region);
     void AddTenuredRegion(SatoriRegion* region);
@@ -222,7 +223,7 @@ private:
     uint8_t m_cardScanTicket;
 
     SatoriShardedWorkList* m_workList;
-    SatoriTrimmer* m_trimmer;
+    SatoriTrimmer m_trimmer;
 
     // regions owned by recycler
     SatoriShardedRegionQueue* m_ephemeralRegions;
@@ -240,7 +241,7 @@ private:
     SatoriShardedRegionQueue* m_relocatingRegions;
     SatoriShardedRegionQueue* m_relocationTargets[Satori::FREELIST_COUNT];
     SatoriShardedRegionQueue* m_relocatedRegions;
-    SatoriRegionQueue* m_relocatedToHigherGenRegions;
+    SatoriRegionQueue m_relocatedToHigherGenRegions;
 
     // store regions for concurrent sweep
     SatoriShardedRegionQueue* m_deferredSweepRegions;
@@ -389,7 +390,7 @@ private:
     int64_t m_osTicksPerMicro;
     int64_t m_timeStampTicksPerMilli;
 
-    SatoriGate* m_workerGate;
+    SatoriGate m_workerGate;
 
     // Idle workers poll this while spinning. Keep it on a cache line of its own, away from the counters
     // below, which are updated with interlocked operations. (the next field starts a new line)
@@ -446,7 +447,7 @@ private:
     int m_incrTargetCount;
     SatoriRegion* m_incrSources[INCR_MAX_REGIONS];
     SatoriRegion* m_incrTargets[INCR_MAX_REGIONS];
-    SatoriWorkList* m_recordedRefs;
+    SatoriWorkList m_recordedRefs;
     volatile int64_t m_incrRecordedRefs;
     // which candidates (by index) are relocated, the recorded locations of the others are skipped
     bool m_incrKeep[INCR_MAX_REGIONS + 1];

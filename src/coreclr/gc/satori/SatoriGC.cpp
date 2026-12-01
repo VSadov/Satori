@@ -338,9 +338,8 @@ HRESULT SatoriGC::Initialize()
 
     SatoriUtil::Initialize();
     SatoriObject::Initialize();
-    SatoriHandlePartitioner::Initialize();
     m_heap = SatoriHeap::Create();
-    if (m_heap == nullptr)
+    if (m_heap == nullptr || !SatoriHandlePartitioner::Initialize(m_heap->Allocator()))
     {
         return E_OUTOFMEMORY;
     }

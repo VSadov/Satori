@@ -60,7 +60,7 @@ private:
     volatile uint16_t _wakeWatchDog;
     volatile size_t _owningThreadId;
 
-    SatoriGate* _gate;
+    SatoriGate _gate;
 
 private:
     static const uint16_t SpinCountNotInitialized = INT16_MIN;
@@ -104,7 +104,7 @@ public:
         _spinCount = DefaultMinSpinCount;
         _wakeWatchDog = 0;
         _owningThreadId = 0;
-        _gate = new (nothrow) SatoriGate();
+        new (&_gate) SatoriGate();
     }
 
     FORCEINLINE

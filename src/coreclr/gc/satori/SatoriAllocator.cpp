@@ -73,13 +73,11 @@ static size_t ProcessorHint()
     return (size_t)((SatoriUtil::GetCurrentThreadTag() * 11400714819323198485llu) >> 32);
 }
 
-void SatoriAllocator::Initialize(SatoriHeap* heap)
+bool SatoriAllocator::Initialize(SatoriHeap* heap)
 {
     m_heap = heap;
 
     int processorCount = (int)GCToOSInterface::GetTotalProcessorCount();
-
-    m_workChunks = SatoriShardedWorkList::AllocAlignedForProcessors(4);
 
     m_immortalRegion = nullptr;
     m_immortalAllocLock.Initialize();
@@ -87,12 +85,14 @@ void SatoriAllocator::Initialize(SatoriHeap* heap)
     m_pinnedRegion = nullptr;
     m_pinnedAllocLock.Initialize();
 
+    m_onHeapRegion = nullptr;
+    m_onHeapAllocLock.Initialize();
+
     m_workChunkRefillLock.Initialize();
     m_workChunkRefillShard = 0;
 
     m_runClaimLock.Initialize();
 
-    m_regionCache = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::Allocator, 4);
     m_regionCacheCount = 0;
     // The cap is a couple of regions for every CPU that this process can use.
     m_regionCacheCap = max((size_t)4, 2 * (size_t)GCToEEInterface::GetCurrentProcessCpuCount());
@@ -123,6 +123,75 @@ void SatoriAllocator::Initialize(SatoriHeap* heap)
     m_pinnedAllocatedBytes = {};
     m_deadThreadsAllocatedBytes = 0;
     m_lastPreciseAllocatedBytes = 0;
+
+    // These come from the heap, so they are allocated after everything that getting a region uses is initialized.
+    // A long-lived region with a commit size does not use the region cache. (see GetRegionCore)
+    m_workChunks = SatoriShardedWorkList::AllocAlignedForProcessors(this, 4);
+    m_regionCache = SatoriShardedRegionQueue::AllocAlignedForProcessors(this, QueueKind::Allocator, 4);
+    return m_workChunks && m_regionCache;
+}
+
+// Allocates at the given alignment in a region that AllocOnHeap allocates from. Returns 0 if it does not fit or cannot be committed.
+static size_t AllocAlignedInRegion(SatoriRegion* region, size_t size, size_t alignment)
+{
+    size_t start = region->GetAllocStart();
+    size_t padding = ALIGN_UP(start, alignment) - start;
+    size_t mem = region->Allocate(padding + size, /*zeroInitialize*/ true);
+    return mem ? mem + padding : 0;
+}
+
+void* SatoriAllocator::AllocOnHeap(size_t size)
+{
+    return AllocOnHeapAligned(size, sizeof(size_t));
+}
+
+// The memory comes from long-lived regions that are used only for this, one at a time. When the current one has no room, another one is taken.
+// Nothing parses these regions, so what they contain does not need to look like objects, and nothing frees them.
+void* SatoriAllocator::AllocOnHeapAligned(size_t size, size_t alignment)
+{
+    _ASSERTE(alignment >= sizeof(size_t) && (alignment & (alignment - 1)) == 0);
+    size = ALIGN_UP(size, sizeof(size_t));
+
+    SatoriLockHolder holder(&m_onHeapAllocLock);
+    SatoriRegion* region = m_onHeapRegion;
+    if (region)
+    {
+        size_t mem = AllocAlignedInRegion(region, size, alignment);
+        if (mem)
+        {
+            return (void*)mem;
+        }
+
+        if (region->GetAllocRemaining() >= ALIGN_UP(region->GetAllocStart(), alignment) - region->GetAllocStart() + size)
+        {
+            // it fits, but could not be committed
+            return nullptr;
+        }
+    }
+
+    // The start of the allocations in a region is aligned only to the pointer size, so ask for room for the worst padding.
+    // The claim commits what we need before it publishes the region, and gives the granules back if it cannot.
+    size_t needed = size + alignment - sizeof(size_t);
+    SatoriRegion* newRegion = GetRegionLongLived(SatoriRegion::RegionSizeForAlloc(needed), SatoriRegion::CommitSizeForAlloc(needed));
+    if (!newRegion)
+    {
+        return nullptr;
+    }
+
+    // Nothing is left to commit, so this cannot fail.
+    size_t mem = AllocAlignedInRegion(newRegion, size, alignment);
+    _ASSERTE(mem != 0);
+
+    // The region could come committed beyond what we need. Later allocations commit what they need.
+    newRegion->TryDecommitAbove(mem + size);
+
+    // Go on with the region that has more room. The other one keeps what was allocated in it.
+    if (!region || newRegion->GetAllocRemaining() > region->GetAllocRemaining())
+    {
+        m_onHeapRegion = newRegion;
+    }
+
+    return (void*)mem;
 }
 
 SatoriRegion* SatoriAllocator::GetRegion(size_t regionSize, size_t commitSize)

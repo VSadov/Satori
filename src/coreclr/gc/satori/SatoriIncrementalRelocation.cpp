@@ -70,7 +70,7 @@ static const double INCR_FIT_UNITS_SCALE = 1000000;
 
 void SatoriRecycler::InitializeIncrementalRelocation()
 {
-    m_recordedRefs = SatoriWorkList::AllocAligned();
+    new (&m_recordedRefs) SatoriWorkList();
     m_incrRecording = false;
     m_isIncrementalRelocation = false;
     m_incrSourceCount = 0;
@@ -414,28 +414,16 @@ void SatoriRecycler::IncrStartSummarizing()
     // The Gen1 summary follows the Gen2 one.
     int shardCount = min(INCR_MAX_SUMMARY_SHARDS, max(1, (int)GCToEEInterface::GetCurrentProcessCpuCount()));
     size_t summarySize = (sizeof(IncrSummaryShard) + sizeof(IncrSourceShard)) * shardCount;
-    // The shards are aligned to cache lines, and an allocation in a region is not: it starts after the sync block of an object.
-    size_t allocSize = summarySize + Satori::CACHE_LINE_GRANULARITY;
 
-    // The summary lives as long as the process, so, like the finalization queue, it is in a region at the highest free granules of a page.
-    // The claim commits what we need before it publishes the region, and gives the granules back if it cannot.
-    SatoriRegion* region = m_heap->Allocator()->GetRegionLongLived(
-        SatoriRegion::RegionSizeForAlloc(allocSize), SatoriRegion::CommitSizeForAlloc(allocSize));
-    if (region == nullptr)
+    // The summary lives as long as the process. Zeroed is the initial state.
+    void* summary = m_heap->Allocator()->AllocOnHeapAligned(summarySize, Satori::CACHE_LINE_GRANULARITY);
+    if (summary == nullptr)
     {
         return;
     }
 
-    // Nothing is left to commit, so this cannot fail. Zeroed is the initial state.
-    size_t chunk = region->Allocate(allocSize, /*zeroInitialize*/ true);
-    _ASSERTE(chunk != 0);
-    size_t summary = ALIGN_UP(chunk, Satori::CACHE_LINE_GRANULARITY);
-
-    // The region could come committed beyond what we need.
-    region->TryDecommitAbove(summary + summarySize);
-
     m_incrSummaryShardCount = shardCount;
-    m_incrGen1Summary = (IncrSourceShard*)(summary + sizeof(IncrSummaryShard) * shardCount);
+    m_incrGen1Summary = (IncrSourceShard*)((size_t)summary + sizeof(IncrSummaryShard) * shardCount);
     m_incrSummary = (IncrSummaryShard*)summary;
 }
 
@@ -490,7 +478,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         return;
     }
 
-    _ASSERTE(m_recordedRefs->IsEmpty());
+    _ASSERTE(m_recordedRefs.IsEmpty());
     m_incrRecordedLast = nullptr;
     m_incrRecordedRefs = 0;
     m_incrAbandonReason = 0;
@@ -796,7 +784,7 @@ void SatoriRecycler::PublishRecordedRefs(SatoriWorkChunk*& chunk)
 
 void SatoriRecycler::PushRecordedChunk(SatoriWorkChunk* chunk)
 {
-    m_recordedRefs->Push(chunk);
+    m_recordedRefs.Push(chunk);
 
     // The first chunk pushed ends the chain. We remember it, so that the chain could be freed at once.
     // (nothing is popped until recording is done, thus only one chunk can see an empty list)
@@ -857,7 +845,7 @@ void SatoriRecycler::FreeRecordedRefs()
 
     // Returning chunks one by one would be a cache miss per chunk, and there could be thousands of chunks.
     // We return the whole chain at once instead.
-    SatoriWorkChunk* first = m_recordedRefs->TakeAll();
+    SatoriWorkChunk* first = m_recordedRefs.TakeAll();
     if (first)
     {
         _ASSERTE(m_incrRecordedLast != nullptr && m_incrRecordedLast->Next() == nullptr);
@@ -1130,7 +1118,7 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
 
     // recorded locations. Some may have been overwritten since, that is fine, we check what is there now.
     // (the locations in the relocated objects are also there, that is fine too - just a redundant update of the old copy)
-    SatoriWorkChunk* chunk = m_recordedRefs->TryPop();
+    SatoriWorkChunk* chunk = m_recordedRefs.TryPop();
     if (chunk)
     {
         MaybeAskForHelp();
@@ -1172,7 +1160,7 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
 
             chunk->SetNext(doneFirst);
             doneFirst = chunk;
-        } while ((chunk = m_recordedRefs->TryPop()));
+        } while ((chunk = m_recordedRefs.TryPop()));
 
         m_heap->Allocator()->ReturnWorkChunks(doneFirst, doneLast);
     }
