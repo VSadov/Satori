@@ -2273,7 +2273,7 @@ void SatoriRecycler::MarkFnConcurrent(PTR_PTR_Object ppObject, ScanContext* sc, 
         }
 
         // In the conservative mode the ref may be stale, and point into a region that is not in use: in the cache,
-        // holding work chunks, the finalization queue or the incremental relocation summary, or not given out yet.
+        // holding work chunks, the finalization queue or what AllocOnHeap allocates, or not given out yet.
         // Such a region has generation -1 and nothing to mark.
         // The region that we have found stays what it is while we mark: regions are not split, and in the conservative mode
         // no region is freed into the free granules while a thread scans a stack (see SatoriAllocator::FreeToBitmap).
