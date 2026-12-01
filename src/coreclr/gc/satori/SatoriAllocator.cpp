@@ -133,12 +133,13 @@ bool SatoriAllocator::Initialize(SatoriHeap* heap)
 
 // Allocates at the given alignment in a region that AllocOnHeap allocates from. Returns 0 if it does not fit or cannot be committed.
 // The region commits only what is allocated, at HugeCommitGranularity, so Allocate has nothing to commit. (see SatoriRegion::TryCommitTightTo)
-static size_t AllocAlignedInRegion(SatoriRegion* region, size_t size, size_t alignment, bool& fits)
+// A failed commit leaves the region as it was.
+static size_t AllocAlignedInRegion(SatoriRegion* region, size_t size, size_t alignment)
 {
     size_t start = region->GetAllocStart();
     size_t padding = ALIGN_UP(start, alignment) - start;
-    fits = padding + size <= region->GetAllocRemaining();
-    if (!fits || !region->TryCommitTightTo(start + padding + size + Satori::MIN_FREE_SIZE))
+    if (padding + size > region->GetAllocRemaining() ||
+        !region->TryCommitTightTo(start + padding + size + Satori::MIN_FREE_SIZE))
     {
         return 0;
     }
@@ -163,22 +164,17 @@ void* SatoriAllocator::AllocOnHeapAligned(size_t size, size_t alignment)
 
     SatoriLockHolder holder(&m_onHeapAllocLock);
     SatoriRegion* region = m_onHeapRegion;
-    bool fits;
     if (region)
     {
-        size_t mem = AllocAlignedInRegion(region, size, alignment, fits);
+        size_t mem = AllocAlignedInRegion(region, size, alignment);
         if (mem)
         {
             return (void*)mem;
         }
-
-        if (fits)
-        {
-            // it fits, but could not be committed
-            return nullptr;
-        }
     }
 
+    // The current region has no room, or could not commit it. Another region may still serve: one that is committed
+    // in full needs no commit. (see the warm-region fallback in TryClaimRegion)
     // The start of the allocations in a region is aligned only to the pointer size, so ask for room for the worst padding.
     // The claim commits what we need before it publishes the region, and gives the granules back if it cannot.
     size_t needed = size + alignment - sizeof(size_t);
@@ -189,7 +185,7 @@ void* SatoriAllocator::AllocOnHeapAligned(size_t size, size_t alignment)
     }
 
     // Nothing is left to commit, so this cannot fail.
-    size_t mem = AllocAlignedInRegion(newRegion, size, alignment, fits);
+    size_t mem = AllocAlignedInRegion(newRegion, size, alignment);
     _ASSERTE(mem != 0);
 
     // The region could come committed beyond what we need. Later allocations commit what they need.

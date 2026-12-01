@@ -98,13 +98,20 @@ private:
     static const uint32_t WaiterWatchdogTicks = 60;
 
 public:
+    SatoriLock() :
+        _state(0),
+        _spinCount(DefaultMinSpinCount),
+        _wakeWatchDog(0),
+        _owningThreadId(0),
+        _gate()
+    {
+    }
+
+    // For a lock in raw storage, whose constructor has not run. A constructed lock must not be initialized again:
+    // the gate may own OS resources. (see SatoriGate)
     void Initialize()
     {
-        _state = 0;
-        _spinCount = DefaultMinSpinCount;
-        _wakeWatchDog = 0;
-        _owningThreadId = 0;
-        new (&_gate) SatoriGate();
+        new (this) SatoriLock();
     }
 
     FORCEINLINE

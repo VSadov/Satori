@@ -99,6 +99,7 @@ public:
 #endif
 
     bool Initialize(SatoriHeap* heap);
+    void StartTrimmer();
 
     void AddEphemeralRegion(SatoriRegion* region);
     void AddTenuredRegion(SatoriRegion* region);

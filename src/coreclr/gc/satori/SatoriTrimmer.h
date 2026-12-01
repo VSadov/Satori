@@ -39,6 +39,7 @@ class SatoriTrimmer
 {
 public:
     void Initialize(SatoriHeap* heap);
+    void Start();
 
     void SetStopSuggested();
     void SetOkToRun();

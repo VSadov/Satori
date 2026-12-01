@@ -355,6 +355,8 @@ HRESULT SatoriGC::Initialize()
         return E_FAIL;
     }
 
+    // After everything that can fail, so that a failed initialization does not leave the thread behind.
+    m_heap->Recycler()->StartTrimmer();
     return S_OK;
 }
 

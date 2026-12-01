@@ -48,7 +48,11 @@ void SatoriTrimmer::Initialize(SatoriHeap* heap)
 
     new (&m_blockedGate) SatoriGate();
     new (&m_sleepGate) SatoriGate();
+}
 
+// Starts the trimmer thread, if trimming is enabled. (see SatoriGC::Initialize)
+void SatoriTrimmer::Start()
+{
     if (SatoriUtil::IsTrimmingEnabled())
     {
         GCToEEInterface::CreateThread(LoopFn, this, false, "Satori GC Trimmer Thread");

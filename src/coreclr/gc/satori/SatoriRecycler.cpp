@@ -290,6 +290,11 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     return true;
 }
 
+void SatoriRecycler::StartTrimmer()
+{
+    m_trimmer.Start();
+}
+
 void SatoriRecycler::ShutDown()
 {
     m_activeWorkerFn = nullptr;
