@@ -217,6 +217,7 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
     m_occupancy[1] = m_occupancyAcc[1] = 0;
     m_occupancy[2] = m_occupancyAcc[2] = 0;
     m_demotedOccupancyAcc = 0;
+    m_ephemeralMarkingEstimate = 0;
     m_occupancyReportingEnabled = false;
 
     m_gen1CountAtLastGen2 = 0;
@@ -272,6 +273,10 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 {
     SatoriRecycler* recycler = (SatoriRecycler*)param;
     Interlocked::Increment(&recycler->m_activeWorkers);
+
+    // workers run at a higher priority in blocking phases. The priority is switched lazily, when released into a different phase.
+    bool boosted = false;
+    int normalPriority = 0;
 
     for (;;)
     {
@@ -336,6 +341,21 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
     released:
         Interlocked::Increment(&recycler->m_activeWorkers);
+
+        bool blocking = recycler->IsBlockingPhase();
+        if (blocking != boosted)
+        {
+            if (blocking)
+            {
+                normalPriority = SatoriUtil::BoostCurrentThreadPriority();
+            }
+            else
+            {
+                SatoriUtil::RestoreCurrentThreadPriority(normalPriority);
+            }
+
+            boosted = blocking;
+        }
 
         auto activeWorkerFn = recycler->m_activeWorkerFn;
         if (activeWorkerFn)
@@ -615,9 +635,12 @@ bool SatoriRecycler::ShouldDoConcurrent(int generation)
 
     // A gen1 GC marks only the ephemeral generations, tenured data is not traversed.
     // Thus a large tenured generation does not make concurrent marking of gen1 worthwhile.
+    // NB: not m_occupancy[0] + m_occupancy[1], which is 0 after a GC that promoted all regions.
+    //     It stays 0 for the second gen1 GC after that too, since the first one usually defers sweeping
+    //     and its numbers are published only in the blocking stage of the next GC, after this decision.
     size_t markingEstimate = generation == 2 ?
         GetTotalOccupancy() :
-        m_occupancy[0] + m_occupancy[1];
+        m_ephemeralMarkingEstimate;
 
     if (markingEstimate < concMarkThreshold)
     {
@@ -740,20 +763,21 @@ bool IsWorkerThread()
     return GCToEEInterface::WasCurrentThreadCreatedByGC();
 }
 
+// The ticks per millisecond are positive, so shifts divide them.
 int64_t SatoriRecycler::HelpQuantumTimeStampTicks()
 {
-        return m_timeStampTicksPerMilli /
+        return m_timeStampTicksPerMilli >>
             (IsWorkerThread() ?
-                8:  // 125 usec
-                64); // 15 usec
+                3:  // 125 usec
+                6); // 15 usec
 }
 
 int64_t SatoriRecycler::HelpQuantumOsTicks()
 {
-        return m_osTicksPerMilli /
+        return m_osTicksPerMilli >>
             (IsWorkerThread() ?
-                8:  // 125 usec
-                64); // 15 usec
+                3:  // 125 usec
+                6); // 15 usec
 }
 
 bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
@@ -951,14 +975,20 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
 
     if (!moreWork)
     {
-        if (m_ccStackMarkState != CC_MARK_STATE_DONE)
+        int stackMarkState = m_ccStackMarkState;
+        if (stackMarkState == CC_MARK_STATE_NONE || stackMarkState == CC_MARK_STATE_MARKING)
         {
             // Stacks are about to be marked, or are being marked. We will be needed there, so stay around.
             // Do not tell new helpers to not enter - that would keep them out of marking stacks, and cleaning
             // could not start before stacks are done anyway, since the marking thread counts as a helper.
+            //
+            // Not while EE is being suspended though. There is nothing to do until it is, and spinning here takes
+            // CPUs from the app threads that need to run to a safe point, which makes the suspension slow.
+            // The suspending thread invites helpers when stacks can be marked.
             moreWork = true;
         }
-        else if (m_concurrentCleaningState == CC_CLEAN_STATE_NOT_READY)
+        else if (stackMarkState == CC_MARK_STATE_DONE &&
+            m_concurrentCleaningState == CC_CLEAN_STATE_NOT_READY)
         {
             // did not try to clean yet, tell new helpers to not enter.
             // there will be more work soon.
@@ -1135,6 +1165,7 @@ private:
 
 void SatoriRecycler::BlockingMarkForConcurrentImpl()
 {
+    int priority = SatoriUtil::BoostCurrentThreadPriority();
     Interlocked::Increment(&m_ccStackMarkingThreadsNum);
     // check state again it could have changed if there were no marking threads
     if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
@@ -1143,6 +1174,7 @@ void SatoriRecycler::BlockingMarkForConcurrentImpl()
     }
 
     Interlocked::Decrement(&m_ccStackMarkingThreadsNum);
+    SatoriUtil::RestoreCurrentThreadPriority(priority);
 }
 
 /* static */
@@ -1184,6 +1216,7 @@ void SatoriRecycler::BlockingMarkForConcurrent()
         }
 
         size_t blockingStart = GCToOSInterface::QueryPerformanceCounter();
+        int priority = SatoriUtil::BoostCurrentThreadPriority();
         GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
 
         // the concurrent pass has already filtered what is in the alternate, make it usable again.
@@ -1229,6 +1262,7 @@ void SatoriRecycler::BlockingMarkForConcurrent()
         UpdateGcCounters(blockingStart);
 
         GCToEEInterface::RestartEE(false);
+        SatoriUtil::RestoreCurrentThreadPriority(priority);
     }
 }
 
@@ -1587,6 +1621,7 @@ NOINLINE
 void SatoriRecycler::BlockingCollect1()
 {
     size_t blockingStart = GCToOSInterface::QueryPerformanceCounter();
+    int priority = SatoriUtil::BoostCurrentThreadPriority();
 
     // stop other threads.
     GCToEEInterface::SuspendEE(SUSPEND_FOR_GC);
@@ -1607,12 +1642,14 @@ void SatoriRecycler::BlockingCollect1()
 
     // restart VM
     GCToEEInterface::RestartEE(true);
+    SatoriUtil::RestoreCurrentThreadPriority(priority);
 }
 
 NOINLINE
 void SatoriRecycler::BlockingCollect2()
 {
     size_t blockingStart = GCToOSInterface::QueryPerformanceCounter();
+    int priority = SatoriUtil::BoostCurrentThreadPriority();
 
     // stop other threads.
     GCToEEInterface::SuspendEE(SUSPEND_FOR_GC);
@@ -1633,6 +1670,7 @@ void SatoriRecycler::BlockingCollect2()
 
     // restart VM
     GCToEEInterface::RestartEE(true);
+    SatoriUtil::RestoreCurrentThreadPriority(priority);
 }
 
 NOINLINE
@@ -1653,6 +1691,15 @@ void SatoriRecycler::UpdateGenerationOccupancies()
     // The value is not seen while it fills up or updated.
     m_occupancy[1] = m_occupancyAcc[1] - m_demotedOccupancyAcc;
     m_occupancy[2] = m_occupancyAcc[2] + m_demotedOccupancyAcc;
+
+    // A GC that promoted all regions leaves the ephemeral generations empty, but the gen1 GCs after it
+    // mark about as much as the ones before it did, so the marking estimate keeps the earlier number.
+    // NB: m_promoteAllRegions still describes the GC whose numbers are published here.
+    //     The next GC sets it in AdjustHeuristics, after publishing.
+    if (!m_promoteAllRegions)
+    {
+        m_ephemeralMarkingEstimate = m_occupancy[0] + m_occupancy[1];
+    }
 
     // No more reporting or accumulating untill enabled again
     m_occupancyReportingEnabled = false;
@@ -3123,7 +3170,7 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
                 size_t groupCount = page->CardGroupCount();
 
                 // if restarting with the same page, continue with the last ii and offset
-                size_t offset = pRestart->rndOffset;
+                size_t offset = pRestart->rndOffset % groupCount;
                 size_t ii = pRestart->ii;
                 if (pRestart->page != page)
                 {
@@ -3134,7 +3181,7 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
 
                 while (ii < groupCount)
                 {
-                    size_t i = (ii + offset) % groupCount;
+                    size_t i = SatoriUtil::WrapIndex(ii + offset, groupCount);
                     ii++;
 
                     int8_t groupState = page->CardGroupState(i);
@@ -3361,7 +3408,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                 size_t groupCount = page->CardGroupCount();
 
                 // if restarting with the same page, continue with the last ii and offset
-                size_t offset = pRestart->rndOffset;
+                size_t offset = pRestart->rndOffset % groupCount;
                 size_t ii = pRestart->ii;
                 if (pRestart->page != page)
                 {
@@ -3372,7 +3419,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
 
                 while (ii < groupCount)
                 {
-                    size_t i = (ii + offset) % groupCount;
+                    size_t i = SatoriUtil::WrapIndex(ii + offset, groupCount);
                     ii++;
 
                     int8_t groupState = page->CardGroupState(i);
@@ -3612,10 +3659,10 @@ void SatoriRecycler::MarkThroughCards()
 
                 size_t groupCount = page->CardGroupCount();
                 // add thread specific offset, to separate somewhat what threads read
-                size_t offset = ThreadSpecificNumber(GlobalGcIndex());
+                size_t offset = ThreadSpecificNumber(GlobalGcIndex()) % groupCount;
                 for (size_t ii = 0; ii < groupCount; ii++)
                 {
-                    size_t i = (offset + ii) % groupCount;
+                    size_t i = SatoriUtil::WrapIndex(offset + ii, groupCount);
                     int8_t groupState = page->CardGroupState(i);
                     if (groupState != Satori::CardState::BLANK)
                     {
@@ -3780,11 +3827,11 @@ void SatoriRecycler::CleanCardsCore()
 
                 size_t groupCount = page->CardGroupCount();
                 // add thread specific offset, to separate somewhat what threads read
-                size_t offset = ThreadSpecificNumber(GlobalGcIndex());
+                size_t offset = ThreadSpecificNumber(GlobalGcIndex()) % groupCount;
 
                 for (size_t ii = 0; ii < groupCount; ii++)
                 {
-                    size_t i = (offset + ii) % groupCount;
+                    size_t i = SatoriUtil::WrapIndex(offset + ii, groupCount);
                     int8_t groupState = page->CardGroupState(i);
                     if (groupState == Satori::CardState::DIRTY)
                     {
@@ -3939,10 +3986,10 @@ void SatoriRecycler::UpdatePointersThroughCards()
 
                 size_t groupCount = page->CardGroupCount();
                 // add thread specific offset, to separate somewhat what threads read
-                size_t offset = ThreadSpecificNumber(GlobalGcIndex());
+                size_t offset = ThreadSpecificNumber(GlobalGcIndex()) % groupCount;
                 for (size_t ii = 0; ii < groupCount; ii++)
                 {
-                    size_t i = (offset + ii) % groupCount;
+                    size_t i = SatoriUtil::WrapIndex(offset + ii, groupCount);
                     int8_t groupState = page->CardGroupState(i);
                     _ASSERTE(groupState < Satori::CardState::PROCESSING);
                     if (groupState == Satori::CardState::REMEMBERED)
@@ -3969,7 +4016,7 @@ void SatoriRecycler::UpdatePointersThroughCards()
                         int8_t* cards = page->CardsForGroup(i);
                         // where the previous walk in this group stopped, see FindObject
                         SatoriObject* hint = nullptr;
-                        SatoriRelocatedRefQueue<8> updateQueue;
+                        SatoriRelocatedRefQueue<16> updateQueue;
                         for (size_t j = 0; j < Satori::CARD_BYTES_IN_CARD_GROUP; j++)
                         {
                             // cards are often sparsely set, if j is aligned, check the entire size_t for 0
@@ -4370,7 +4417,8 @@ void SatoriRecycler::DependentHandlesRescanWorker()
 void SatoriRecycler::PromoteHandlesAndFreeRelocatedRegions()
 {
     // NB: we may promote some objects in gen1 gc, but it is ok if handles stay young.
-    //     promote handles only after en-masse promotion.
+    //     promote handles only after en-masse promotion. Then every survivor is in gen2, or demoted and
+    //     marked as a root by gen1 GCs, so the young handles can go straight to gen2.
     if (m_promoteAllRegions)
     {
         SatoriHandlePartitioner::StartNextScan();
@@ -5166,23 +5214,34 @@ bool SatoriRecycler::RelocateRegionSplit(SatoriRegion* relocationSource, size_t 
     size_t finDst = 0;
     if (withFinalizables)
     {
-        SatoriObject* f = relocationSource->FirstObject();
-        do
+        if (relocationSource->IsPreSwept())
         {
-            f = relocationSource->SkipUnmarked(f);
-            if (f->Start() >= objLimit)
+            // presweep has walked the live objects already
+            finBytes = relocationSource->PreSweptFinalizableBytes();
+        }
+        else
+        {
+            SatoriObject* f = relocationSource->FirstObject();
+            SatoriRegion::SweepPrefetcher finPrefetcher;
+            relocationSource->SweepPrefetchStart(finPrefetcher, f);
+            do
             {
-                break;
-            }
+                f = relocationSource->SkipUnmarked(f);
+                if (f->Start() >= objLimit)
+                {
+                    break;
+                }
 
-            size_t size = f->Size();
-            if (f->RawGetMethodTable()->HasFinalizer())
-            {
-                finBytes += size;
-            }
+                relocationSource->SweepPrefetchAdvance(finPrefetcher, f);
+                size_t size = f->Size();
+                if (f->RawGetMethodTable()->HasFinalizer())
+                {
+                    finBytes += size;
+                }
 
-            f = (SatoriObject*)(f->Start() + size);
-        } while (f->Start() < objLimit);
+                f = (SatoriObject*)(f->Start() + size);
+            } while (f->Start() < objLimit);
+        }
 
         if (finBytes > 0)
         {
@@ -5342,13 +5401,21 @@ bool SatoriRecycler::RelocateRegionSplit(SatoriRegion* relocationSource, size_t 
             u = relocationSource->SkipUnmarked(u);
             SatoriObject* copy = (SatoriObject*)*((size_t*)u - 1);
             *((size_t*)u - 1) = *((size_t*)copy - 1);
+            size_t size = u->Size();
             // in gen2 the targets that are swept are the marked ones (see the asserts above)
-            if (!copy->ContainingRegion()->DoNotSweep())
+            SatoriRegion* copyRegion = copy->ContainingRegion();
+            if (!copyRegion->DoNotSweep())
             {
                 copy->ClearMarked();
+                // A preswept target is not swept again and its references are updated only in the marked objects,
+                // thus the copy must not stay there as an object.
+                if (copyRegion->IsPreSwept())
+                {
+                    SatoriObject::FormatAsFree(copy->Start(), size);
+                }
             }
 
-            u = (SatoriObject*)(u->Start() + u->Size());
+            u = (SatoriObject*)(u->Start() + size);
         }
     }
 
@@ -5603,7 +5670,7 @@ void SatoriRecycler::UpdatePointersInObjectRanges()
     if (srcChunk)
     {
         MaybeAskForHelp();
-        SatoriRelocatedRefQueue<8> updateQueue;
+        SatoriRelocatedRefQueue<16> updateQueue;
         do
         {
             _ASSERTE(srcChunk->IsRange());
@@ -5667,9 +5734,18 @@ void SatoriRecycler::UpdateRegions(SatoriShardedRegionQueue* queue, SatoriSharde
                 curRegion->IndividuallyPromote();
             }
 
+            bool updatedPreSwept = false;
             if (curRegion->IsPreSwept())
             {
                 _ASSERTE (curRegion->Generation() <= m_condemnedGeneration);
+                if (m_isRelocating && !m_isIncrementalRelocation)
+                {
+                    // While the marks are still there, update only the marked objects.
+                    // The rest of the region is free and has no references.
+                    curRegion->UpdatePointersPreSwept();
+                    updatedPreSwept = true;
+                }
+
                 curRegion->FinishSweepForPreSwept();
             }
 
@@ -5703,7 +5779,10 @@ void SatoriRecycler::UpdateRegions(SatoriShardedRegionQueue* queue, SatoriSharde
                     // this can happen when relocation adds a region.
                     if (curRegion->DoNotSweep())
                     {
-                        curRegion->UpdatePointers();
+                        if (!updatedPreSwept)
+                        {
+                            curRegion->UpdatePointers();
+                        }
                     }
                     else
                     {
