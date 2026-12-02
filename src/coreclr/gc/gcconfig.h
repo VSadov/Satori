@@ -170,6 +170,9 @@ public:
     INT_CONFIG   (IncrRelocBudget,           "gcIncrRelocBudget",         NULL,                                -1,                 "Specifies the pause (hex, in microseconds) that incremental relocation may add to a Gen2 GC. It is only a limit, see gcIncrRelocBacklog. The cost model is calibrated at run time. 0 - no incremental relocation. -1 - default (4 ms)") \
     INT_CONFIG   (IncrRelocRefs,             "gcIncrRelocRefs",           NULL,                                -1,                 "Specifies max number of recorded references (hex) after which incremental relocation is abandoned. -1 or 0 - derived from the budget") \
     INT_CONFIG   (IncrRelocBacklog,          "gcIncrRelocBacklog",        NULL,                                -1,                 "Specifies (hex, in percent of Gen2 space) how much reclaimable space may remain in sparse regions. Incremental relocation relocates only as much as brings it down to this. -1 - default (25%)") \
+    BOOL_CONFIG  (IncrRelocNormal,           "gcIncrRelocNormal",         NULL,                                false,              "Experimental. Specifies whether a Gen2 GC in normal mode relocates incrementally instead of regularly. Gen1 GCs still relocate regularly") \
+    INT_CONFIG   (IncrRelocMaxSources,       "gcIncrRelocMaxSources",     NULL,                                -1,                 "Experimental. Specifies (hex) how many sources incremental relocation may select, up to 1023. -1 - default (255)") \
+    BOOL_CONFIG  (IncrRelocSelfFit,          "gcIncrRelocSelfFit",        NULL,                                false,              "Experimental. Specifies whether a region that could take its own objects in its own free span may be an incremental relocation source") \
 
 // This class is responsible for retreiving configuration information
 // for how the GC should operate.

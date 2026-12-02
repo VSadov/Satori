@@ -84,6 +84,7 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     m_incrCopyRangeCount = 0;
     m_incrCopyRangeClaim = 0;
     m_incrSelectionDone = false;
+    m_incrMaxSources = min(SatoriUtil::IncrRelocMaxSources(), INCR_MAX_REGIONS);
     m_incrSelectedObjs = 0;
     m_incrUnitsBudget = 0;
     m_incrPlannedUnits = 0;
@@ -107,9 +108,61 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     m_incrCandidates = nullptr;
     m_incrSummaryShardCount = 0;
     // The summary is allocated when low latency mode is first seen. (see IncrStartSummarizing)
-    if (SatoriUtil::IsIncrementalRelocation() && SatoriUtil::IsLowLatencyMode())
+    if (SatoriUtil::IsIncrementalRelocation() &&
+        (SatoriUtil::IsLowLatencyMode() || SatoriUtil::IsIncrementalRelocationInNormalMode()))
     {
         IncrStartSummarizing();
+    }
+}
+
+bool SatoriRecycler::IsIncrementalRelocationMode()
+{
+    return IsLowLatencyMode() || SatoriUtil::IsIncrementalRelocationInNormalMode();
+}
+
+// Sorts a small array in place, by "less", the smallest first. (a heapsort, the arrays have at most INCR_MAX_REGIONS)
+template <typename T, typename Less>
+static void IncrSort(T* items, int count, Less less)
+{
+    auto siftDown = [&](int i, int end)
+    {
+        T item = items[i];
+        for (;;)
+        {
+            int child = i * 2 + 1;
+            if (child >= end)
+            {
+                break;
+            }
+
+            if (child + 1 < end && less(items[child], items[child + 1]))
+            {
+                child++;
+            }
+
+            if (!less(item, items[child]))
+            {
+                break;
+            }
+
+            items[i] = items[child];
+            i = child;
+        }
+
+        items[i] = item;
+    };
+
+    for (int i = count / 2 - 1; i >= 0; i--)
+    {
+        siftDown(i, count);
+    }
+
+    for (int end = count - 1; end > 0; end--)
+    {
+        T top = items[0];
+        items[0] = items[end];
+        items[end] = top;
+        siftDown(0, end);
     }
 }
 
@@ -281,9 +334,10 @@ void SatoriRecycler::IncrEvaluateRegion(SatoriRegion* region, double refsPerObj,
 
     // As in ReclaimSizeIfRelocated, we do not want to move much.
     // A region that could take its own objects in one of its free spans is a better target than a source.
+    // (EXPERIMENT: unless gcIncrRelocSelfFit says it may be a source too)
     // Pinned object heap objects keep a region in place. A region that was pinned by marking is likely to be pinned again.
     if (occupancy <= Satori::REGION_SIZE_GRANULARITY / 2 &&
-        bucket < SatoriUtil::BucketForAlloc(occupancy) &&
+        (bucket < SatoriUtil::BucketForAlloc(occupancy) || SatoriUtil::IsIncrRelocSelfFit()) &&
         !region->HasPinnedObjects() &&
         !region->WasPinnedByMark())
     {
@@ -365,7 +419,7 @@ void SatoriRecycler::IncrSummarizeRegion(SatoriRegion* region)
         if (info.m_isSource)
         {
             shard.m_eligibleGain += info.m_gain;
-            IncrHeapInsertSmallest(shard.m_sources, shard.m_sourceCount, INCR_MAX_REGIONS, info.m_source);
+            IncrHeapInsertSmallest(shard.m_sources, shard.m_sourceCount, m_incrMaxSources, info.m_source);
         }
 
         if (info.m_isTarget)
@@ -397,7 +451,7 @@ void SatoriRecycler::IncrSummarizeGen1Region(SatoriRegion* region)
         IncrSourceShard& shard = m_incrGen1Summary[IncrSummaryShardIndex(m_incrSummaryShardCount)];
         IncrSpinLockEnter(&shard.m_lock);
         shard.m_eligibleGain += info.m_gain;
-        IncrHeapInsertSmallest(shard.m_sources, shard.m_sourceCount, INCR_MAX_REGIONS, info.m_source);
+        IncrHeapInsertSmallest(shard.m_sources, shard.m_sourceCount, m_incrMaxSources, info.m_source);
         IncrSpinLockLeave(&shard.m_lock);
     }
 }
@@ -475,7 +529,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
     // Forced compaction relocates regularly, even in low latency mode.
     if (m_condemnedGeneration != 2 ||
         m_incrSummary == nullptr ||
-        !IsLowLatencyMode() ||
+        !IsIncrementalRelocationMode() ||
         m_forceCompact)
     {
         return;
@@ -520,7 +574,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         IncrSpinLockEnter(&shard.m_lock);
         for (int i = 0; i < shard.m_sourceCount; i++)
         {
-            IncrHeapInsertSmallest(sources, sourceCount, INCR_MAX_REGIONS, shard.m_sources[i]);
+            IncrHeapInsertSmallest(sources, sourceCount, m_incrMaxSources, shard.m_sources[i]);
         }
 
         eligibleGain += shard.m_eligibleGain;
@@ -540,7 +594,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         IncrSpinLockEnter(&shard.m_lock);
         for (int i = 0; i < shard.m_sourceCount; i++)
         {
-            IncrHeapInsertSmallest(sources, sourceCount, INCR_MAX_REGIONS, shard.m_sources[i]);
+            IncrHeapInsertSmallest(sources, sourceCount, m_incrMaxSources, shard.m_sources[i]);
         }
 
         eligibleGain += shard.m_eligibleGain;
@@ -551,9 +605,10 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
     IncrHeapSort(sources, sourceCount);
 
     // the largest spans first
+    int maxTargets = m_incrMaxSources;
     for (int b = INCR_TARGET_BUCKETS - 1; b >= 0; b--)
     {
-        for (int s = 0; s < m_incrSummaryShardCount && targetCount < INCR_MAX_REGIONS * 2; s++)
+        for (int s = 0; s < m_incrSummaryShardCount && targetCount < maxTargets * 2; s++)
         {
             if (shardTargets[s][b] == 0)
             {
@@ -562,7 +617,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
 
             IncrSummaryShard& shard = m_incrSummary[s];
             IncrSpinLockEnter(&shard.m_lock);
-            int n = min(shard.m_targetCounts[b], INCR_MAX_REGIONS * 2 - targetCount);
+            int n = min(shard.m_targetCounts[b], maxTargets * 2 - targetCount);
             for (int i = 0; i < n; i++)
             {
                 targets[targetCount++] = shard.m_targets[b][i];
@@ -660,24 +715,18 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         _ASSERTE(candidates.m_sources[i]->Generation() >= 1);
         _ASSERTE((size_t)candidates.m_sources[i]->ObjCount() == candidates.m_sourceObjs[i]);
         candidates.m_sourceRefs[i] = 0;
-        candidates.m_sources[i]->RelocationCandidateIndex() = (uint8_t)(i + 1);
+        candidates.m_sources[i]->RelocationCandidateIndex() = (uint16_t)(i + 1);
     }
 
     // Targets are the ones with the largest spans, but not the sources.
-    // The sources are few. To not look at the headers of the targets, we look them up in a sorted copy.
+    // To not look at the headers of the targets, we look them up in a sorted copy of the sources.
     SatoriRegion** sortedSources = candidates.m_scratch.m_select.m_sortedSources;
     for (int i = 0; i < m_incrSourceCount; i++)
     {
-        SatoriRegion* region = candidates.m_sources[i];
-        int j = i;
-        while (j > 0 && sortedSources[j - 1] > region)
-        {
-            sortedSources[j] = sortedSources[j - 1];
-            j--;
-        }
-
-        sortedSources[j] = region;
+        sortedSources[i] = candidates.m_sources[i];
     }
+
+    IncrSort(sortedSources, m_incrSourceCount, [](SatoriRegion* a, SatoriRegion* b) { return a < b; });
 
     auto isSource = [&](SatoriRegion* region)
     {
@@ -699,7 +748,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         return lo < m_incrSourceCount && sortedSources[lo] == region;
     };
 
-    for (int i = 0; i < targetCount && m_incrTargetCount < INCR_MAX_REGIONS && m_incrSourceCount > 0; i++)
+    for (int i = 0; i < targetCount && m_incrTargetCount < maxTargets && m_incrSourceCount > 0; i++)
     {
         SatoriRegion* region = targets[i];
         if (!isSource(region))
@@ -953,44 +1002,30 @@ void SatoriRecycler::PlanIncrementalRelocation()
     // Keep what fits the budget. The least efficient candidates (by cost per gain) are dropped first,
     // these are often the ones referenced from too many places.
     // If going through the references to the dropped ones alone does not fit, nothing is relocated.
-    while (keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF > m_incrUnitsBudget && keepCount > 0)
+    int* order = candidates.m_scratch.m_plan.m_keepOrder;
+    for (int i = 0; i < keepCount; i++)
     {
-        int worst = 0;
-        for (int i = 1; i < keepCount; i++)
-        {
-            if ((double)keepCost[i] * keepGain[worst] > (double)keepCost[worst] * keepGain[i])
-            {
-                worst = i;
-            }
-        }
+        order[i] = i;
+    }
 
-        keepTotalCost -= keepCost[worst];
-        skippedRefs += keepRefs[worst];
-        keepCount--;
-        keep[worst] = keep[keepCount];
-        keepIndex[worst] = keepIndex[keepCount];
-        keepCost[worst] = keepCost[keepCount];
-        keepGain[worst] = keepGain[keepCount];
-        keepRefs[worst] = keepRefs[keepCount];
+    if (keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF > m_incrUnitsBudget)
+    {
+        // the most efficient first, so the least efficient are at the end
+        IncrSort(order, keepCount,
+            [&](int a, int b) { return (double)keepCost[a] * keepGain[b] < (double)keepCost[b] * keepGain[a]; });
+
+        while (keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF > m_incrUnitsBudget && keepCount > 0)
+        {
+            int worst = order[--keepCount];
+            keepTotalCost -= keepCost[worst];
+            skippedRefs += keepRefs[worst];
+        }
     }
 
     // Largest first, since these are harder to fit. PlanRegions does that too.
     // Push puts at the head, so we push the smallest first.
-    for (int i = 1; i < keepCount; i++)
-    {
-        SatoriRegion* region = keep[i];
-        int index = keepIndex[i];
-        int j = i;
-        while (j > 0 && keep[j - 1]->Occupancy() > region->Occupancy())
-        {
-            keep[j] = keep[j - 1];
-            keepIndex[j] = keepIndex[j - 1];
-            j--;
-        }
-
-        keep[j] = region;
-        keepIndex[j] = index;
-    }
+    IncrSort(order, keepCount,
+        [&](int a, int b) { return keep[a]->Occupancy() < keep[b]->Occupancy(); });
 
     // Recorded locations of references to the candidates that we keep are the ones to update.
     // Recorded locations of references to the rest are skipped.
@@ -1000,8 +1035,8 @@ void SatoriRecycler::PlanIncrementalRelocation()
     {
         // The candidate is in the tenured queue, or in the ephemeral one if it is Gen1. It must be taken out, to not be treated as staying.
         // (finalization tracking queues are empty when planning a Gen2 GC, see Plan)
-        SatoriRegion* region = keep[i];
-        int index = keepIndex[i];
+        SatoriRegion* region = keep[order[i]];
+        int index = keepIndex[order[i]];
         if (m_tenuredRegions->TryRemove(region) ||
             m_ephemeralRegions->TryRemove(region))
         {

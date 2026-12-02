@@ -120,7 +120,7 @@ public:
     {
         if (recording && m_enabled)
         {
-            uint8_t candidateIndex = childRegion->RelocationCandidateIndex();
+            uint16_t candidateIndex = childRegion->RelocationCandidateIndex();
             if (candidateIndex != 0)
             {
                 // References from within the candidate are updated in the copies. (candidates are not large regions)
@@ -1781,6 +1781,12 @@ void SatoriRecycler::BlockingCollectImpl()
     {
         // Regular relocation costs are proportional to the heap size and are not acceptable in low latency mode.
         // We may still relocate incrementally. See PlanIncrementalRelocation.
+        m_isRelocating = false;
+    }
+
+    // EXPERIMENT: Gen2 GCs in normal mode may relocate incrementally instead. (see gcIncrRelocNormal)
+    if (m_condemnedGeneration == 2 && SatoriUtil::IsIncrementalRelocationInNormalMode() && !m_forceCompact)
+    {
         m_isRelocating = false;
     }
 
@@ -4580,7 +4586,7 @@ void SatoriRecycler::Plan()
     // gen1 is always rebuilt, clear counters
     m_occupancyAcc[1] = 0;
     m_estimatedEphemeralReclaim = 0;
-    if (m_incrSummary == nullptr && SatoriUtil::IsIncrementalRelocation() && IsLowLatencyMode())
+    if (m_incrSummary == nullptr && SatoriUtil::IsIncrementalRelocation() && IsIncrementalRelocationMode())
     {
         IncrStartSummarizing();
     }

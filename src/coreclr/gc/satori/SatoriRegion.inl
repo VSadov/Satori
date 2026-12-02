@@ -944,7 +944,7 @@ inline bool& SatoriRegion::IsRelocated()
     return m_isRelocated;
 }
 
-inline uint8_t& SatoriRegion::RelocationCandidateIndex()
+inline uint16_t& SatoriRegion::RelocationCandidateIndex()
 {
     return m_relocationCandidateIndex;
 }

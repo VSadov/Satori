@@ -776,6 +776,28 @@ public:
         return n < 0 ? 25 : (size_t)n;
     }
 
+    // DOTNET_gcIncrRelocNormal (experimental)
+    // Gen2 GCs in normal mode relocate incrementally instead of regularly. Gen1 GCs still relocate regularly.
+    static bool IsIncrementalRelocationInNormalMode()
+    {
+        return GCConfig::GetIncrRelocNormal() && IsIncrementalRelocation();
+    }
+
+    // DOTNET_gcIncrRelocMaxSources (experimental)
+    // How many sources incremental relocation may select. The recycler caps this at what fits its tables.
+    static int IncrRelocMaxSources()
+    {
+        int64_t n = GCConfig::GetIncrRelocMaxSources();
+        return n <= 0 ? 255 : (int)min(n, (int64_t)INT32_MAX);
+    }
+
+    // DOTNET_gcIncrRelocSelfFit (experimental)
+    // A region that could take its own objects in its own free span may be an incremental relocation source too.
+    static bool IsIncrRelocSelfFit()
+    {
+        return GCConfig::GetIncrRelocSelfFit();
+    }
+
     // DOTNET_gcParallel
     static int MaxWorkersCount()
     {

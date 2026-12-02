@@ -423,12 +423,14 @@ private:
     // If the candidates are still relocatable when marking is done, the blocking phase relocates only these
     // and updates only roots, recorded locations and the copies. Everything else stays and is swept later,
     // as if the GC did not relocate. Thus the cost is proportional to what we relocate, not to the heap size.
-    // candidates are identified by indices 1..INCR_MAX_REGIONS, which must fit in a byte
-    static const int INCR_MAX_REGIONS = 255;
+    // candidates are identified by indices 1..INCR_MAX_REGIONS, which must fit in m_relocationCandidateIndex (16 bits)
+    // and in the top bits of a recorded location (see INCR_INDEX_SHIFT).
+    // EXPERIMENT: the tables are sized for 1023 candidates, but only m_incrMaxSources are used. (255 by default, as before)
+    static const int INCR_MAX_REGIONS = 1023;
 
-    // The index of the candidate is kept in the top byte of a recorded location (heap addresses use far fewer than 56 bits).
+    // The index of the candidate is kept in the top 10 bits of a recorded location (heap addresses use far fewer than 54 bits).
     // This lets us skip, without reading the location, references to candidates that end up not relocated.
-    static const int INCR_INDEX_SHIFT = 56;
+    static const int INCR_INDEX_SHIFT = 54;
     static const size_t INCR_LOCATION_MASK = ((size_t)1 << INCR_INDEX_SHIFT) - 1;
 
     struct IncrCopyRange
@@ -462,6 +464,8 @@ private:
 
     // Selection was done for this GC, even if nothing was selected. Planning then decides how to relocate.
     bool m_incrSelectionDone;
+    // how many sources selection may take, and how many targets (see INCR_MAX_REGIONS)
+    int m_incrMaxSources;
     size_t m_incrSelectedObjs;
     // the budget of the current GC in cost units, and what the kept candidates are estimated to cost.
     size_t m_incrUnitsBudget;
@@ -574,6 +578,8 @@ private:
                 size_t m_keepGain[INCR_MAX_REGIONS];
                 size_t m_keepRefs[INCR_MAX_REGIONS];
                 int m_keepIndex[INCR_MAX_REGIONS];
+                // the kept ones, by index into the arrays above, in the order of dropping and then of relocating
+                int m_keepOrder[INCR_MAX_REGIONS];
             } m_plan;
         } m_scratch;
     };
@@ -584,6 +590,9 @@ private:
     size_t Gen1RegionCount();
     size_t Gen2RegionCount();
     size_t RegionCount();
+
+    // Low latency mode relocates incrementally. (EXPERIMENT: so does normal mode, if asked, see gcIncrRelocNormal)
+    bool IsIncrementalRelocationMode();
 
     static void DeactivateFn(gc_alloc_context* context, void* param);
     static void ConcurrentPhasePrepFn(gc_alloc_context* gcContext, void* param);

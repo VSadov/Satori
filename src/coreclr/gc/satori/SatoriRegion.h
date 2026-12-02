@@ -273,7 +273,7 @@ public:
     bool& DoNotSweep();
     bool& IsPreSwept();
     bool& IsRelocated();
-    uint8_t& RelocationCandidateIndex();
+    uint16_t& RelocationCandidateIndex();
     bool& AcceptedPromotedObjects();
     bool& AcceptedRelocatedFinalizables();
     bool& IndividuallyPromoted();
@@ -377,7 +377,7 @@ private:
             // The value is 1 + the index in the recycler's list of candidates.
             // Read by the marker for every reference, so it shares the cache line with the generation.
             // Written only when candidates are selected and when recording ends.
-            uint8_t m_relocationCandidateIndex;
+            uint16_t m_relocationCandidateIndex;
             size_t m_end;
             SatoriPage* m_containingPage;
 
