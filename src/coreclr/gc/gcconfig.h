@@ -162,6 +162,7 @@ public:
     BOOL_CONFIG  (PacingGC,                  "gcPace",                    NULL,                                true,               "Specifies whether allocation pacing is enabled")                                         \
     INT_CONFIG   (GCRate,                    "gcRate",                    NULL,                                -1,                 "Specifies soft min limit for time between GCs in milliseconds. -1 - default")            \
     INT_CONFIG   (GCSpin,                    "gcSpin",                    NULL,                                -1,                 "Spin")                                                                                   \
+    INT_CONFIG   (BlockingSpin,              "gcBlockingSpin",            NULL,                                0,                  "Experimental. Specifies (hex, in microseconds) how long idle GC helpers spin before sleeping while a blocking GC is in progress. 0 - same as gcSpin") \
     INT_CONFIG   (Gen2Target,                "gcGen2Target",              NULL,                                -1,                 "Specifies target for Gen2 GC (in terms of % of the last known size)")                    \
     INT_CONFIG   (Gen1Target,                "gcGen1Target",              NULL,                                -1,                 "Specifies target for Gen1 GC (in terms of % of the last known size)")                    \
     INT_CONFIG   (ReusableTarget,            "gcReusableTarget",          NULL,                                -1,                 "Specifies how much free space may be held in reusable regions (in terms of % of expected gen1 allocation)") \
@@ -173,6 +174,7 @@ public:
     BOOL_CONFIG  (IncrRelocNormal,           "gcIncrRelocNormal",         NULL,                                false,              "Experimental. Specifies whether a Gen2 GC in normal mode relocates incrementally instead of regularly. Gen1 GCs still relocate regularly") \
     INT_CONFIG   (IncrRelocMaxSources,       "gcIncrRelocMaxSources",     NULL,                                -1,                 "Experimental. Specifies (hex) how many sources incremental relocation may select, up to 1023. -1 - default (255)") \
     BOOL_CONFIG  (IncrRelocSelfFit,          "gcIncrRelocSelfFit",        NULL,                                false,              "Experimental. Specifies whether a region that could take its own objects in its own free span may be an incremental relocation source") \
+    INT_CONFIG   (IncrRelocSelect,           "gcIncrRelocSelect",         NULL,                                0,                  "Experimental. Incremental relocation selection (hex flags): 1 - estimate references per object by decaying sums, not by the cautious average. 2 - select for twice the budget, planning keeps what fits") \
 
 // This class is responsible for retreiving configuration information
 // for how the GC should operate.

@@ -798,6 +798,20 @@ public:
         return GCConfig::GetIncrRelocSelfFit();
     }
 
+    // DOTNET_gcIncrRelocSelect (experimental)
+    // 1 - references per object are estimated by decaying sums, not by the cautious average.
+    static bool IsIncrRelocSelectSums()
+    {
+        return (GCConfig::GetIncrRelocSelect() & 1) != 0;
+    }
+
+    // DOTNET_gcIncrRelocSelect (experimental)
+    // 2 - selection takes candidates for twice the budget, planning keeps what fits.
+    static bool IsIncrRelocSelectOver()
+    {
+        return (GCConfig::GetIncrRelocSelect() & 2) != 0;
+    }
+
     // DOTNET_gcParallel
     static int MaxWorkersCount()
     {
@@ -831,6 +845,13 @@ public:
         }
 
         return gcSpin;
+    }
+
+    // DOTNET_gcBlockingSpin (experimental)
+    // How long idle helpers spin while a blocking GC is in progress. 0 - same as gcSpin.
+    static int BlockingSpin()
+    {
+        return (int)GCConfig::GetBlockingSpin();
     }
 
     // DOTNET_gcReusableTarget

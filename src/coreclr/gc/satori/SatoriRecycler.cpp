@@ -83,6 +83,79 @@ bool SatoriRecycler::DevLogEnabled()
     return s_devState == 1;
 }
 
+// DEVLOG: the profile of an incremental relocation (see IncrDevProfile)
+static thread_local size_t t_devPhaseSeq;
+static size_t s_devPhaseSeq;
+
+static void DevMax(volatile size_t* location, int64_t value)
+{
+    if (value <= 0)
+    {
+        return;
+    }
+
+    size_t current;
+    while ((size_t)value > (current = *location) &&
+        Interlocked::CompareExchange(location, (size_t)value, current) != current)
+    {
+    }
+}
+
+int64_t SatoriRecycler::DevTicks()
+{
+    return s_devState == 1 && m_isIncrementalRelocation ? minipal_hires_ticks() : 0;
+}
+
+void SatoriRecycler::DevStage(int stage)
+{
+    if (s_devState == 1)
+    {
+        m_incrDev.m_prof.m_stage[stage] = minipal_hires_ticks();
+    }
+}
+
+void SatoriRecycler::DevPhaseStart(int phase)
+{
+    if (DevTicks() != 0)
+    {
+        IncrDevProfile& p = m_incrDev.m_prof;
+        p.m_phaseSeq[phase] = ++s_devPhaseSeq;
+        p.m_workers = max(p.m_workers, (int)m_totalWorkers);
+        p.m_phaseStart[phase] = minipal_hires_ticks();
+    }
+}
+
+void SatoriRecycler::DevPhaseEnd(int phase)
+{
+    if (DevTicks() != 0)
+    {
+        IncrDevProfile& p = m_incrDev.m_prof;
+        p.m_phaseWall[phase] = minipal_hires_ticks() - p.m_phaseStart[phase];
+    }
+}
+
+void SatoriRecycler::DevWork(int phase, int work, int64_t start)
+{
+    if (start == 0)
+    {
+        return;
+    }
+
+    int64_t end = minipal_hires_ticks();
+    IncrDevProfile& p = m_incrDev.m_prof;
+    Interlocked::ExchangeAdd64(&p.m_workBusy[work], end - start);
+    Interlocked::ExchangeAdd64(&p.m_workCount[work], (int64_t)1);
+    DevMax(&p.m_workEnd[work], end - p.m_phaseStart[phase]);
+
+    // the first piece of work of this thread in the phase
+    if (t_devPhaseSeq != p.m_phaseSeq[phase])
+    {
+        t_devPhaseSeq = p.m_phaseSeq[phase];
+        Interlocked::Increment(&p.m_phaseThreads[phase]);
+        DevMax(&p.m_phaseLastJoin[phase], start - p.m_phaseStart[phase]);
+    }
+}
+
 void SatoriRecycler::DevCaptureGc(IncrDevStats& snapshot, size_t pauseUsecs)
 {
     if (!DevLogEnabled())
@@ -136,7 +209,7 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
             "budget=%.0f fixed=%.0f usPerKUnit=%.4f refsPerObj=%.2f unitsBudget=%zu "
             "sel=%d selG1=%d selGain=%.1f selUnits=%zu skipBudget=%d stop=%d probe=%d tgtFound=%d tgtSel=%d "
             "recRefs=%lld maxRefs=%zu abandon=%d unmov=%d dropBudget=%d notInQ=%d relocating=%d plannedUnits=%zu plannedGain=%.1f "
-            "predUs=%.0f measUs=%.0f rootsUs=%.0f empty=%d copied=%.1f\n",
+            "predUs=%.0f measUs=%.0f rootsUs=%.0f empty=%d copied=%.1f selObjs=%zu selRefsEst=%.0f\n",
             s.m_tMs, s.m_gcIndex, s.m_summarySources, s.m_summaryGen1Sources, s.m_mergedSources,
             s.m_eligibleGain / MB, s.m_gen2Space / MB, s.m_toleratedBacklog / MB, s.m_neededGain / MB,
             s.m_budgetUs, s.m_fixedUs, s.m_usPerUnit * 1000, s.m_refsPerObj, s.m_unitsBudget,
@@ -144,7 +217,47 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
             s.m_stopReason, (int)s.m_probe, s.m_targetsFound, s.m_targetsSelected,
             (long long)s.m_recordedRefs, s.m_maxRecordedRefs, s.m_abandonReason, s.m_unmovable, s.m_droppedForBudget,
             s.m_notInQueue, s.m_relocating, s.m_plannedUnits, s.m_plannedGain / MB,
-            s.m_predictedUs, s.m_measuredUs, s.m_rootsUs, s.m_emptyAtRelocation, s.m_copiedBytes / MB);
+            s.m_predictedUs, s.m_measuredUs, s.m_rootsUs, s.m_emptyAtRelocation, s.m_copiedBytes / MB,
+            s.m_selectedObjs, s.m_selectedRefsEstimate);
+    }
+
+    if (s.m_generation == 2)
+    {
+        // the stages of the pause, and when relocating incrementally, its phases and the work in them (microseconds)
+        static const char* phases[INCR_DEV_PHASES] = { "rl", "up", "fr" };
+        static const char* works[INCR_DEV_WORKS] = { "region", "live", "hnd", "stk", "fq", "rng", "refs", "prom", "free" };
+        const IncrDevProfile& p = s.m_prof;
+        double usPerTick = 1000000.0 / (double)minipal_hires_tick_frequency();
+        auto stage = [&](int from, int to)
+        {
+            return p.m_stage[from] != 0 && p.m_stage[to] != 0 ? (double)(p.m_stage[to] - p.m_stage[from]) * usPerTick : 0.0;
+        };
+
+        fprintf(s_devOut,
+            "PH t=%zu idx=%zu reloc=%d workers=%d st.sweep=%.0f st.mark=%.0f st.plan=%.0f st.reloc=%.0f st.update=%.0f st.rest=%.0f incrPlan=%.1f",
+            s.m_tMs, s.m_gcIndex, s.m_relocKind, p.m_workers,
+            stage(INCR_DEV_ST_START, INCR_DEV_ST_SWEPT), stage(INCR_DEV_ST_SWEPT, INCR_DEV_ST_MARKED),
+            stage(INCR_DEV_ST_MARKED, INCR_DEV_ST_PLANNED), stage(INCR_DEV_ST_PLANNED, INCR_DEV_ST_RELOCATED),
+            stage(INCR_DEV_ST_RELOCATED, INCR_DEV_ST_UPDATED), stage(INCR_DEV_ST_UPDATED, INCR_DEV_ST_END),
+            (double)p.m_planTicks * usPerTick);
+        if (s.m_relocKind == 2)
+        {
+            for (int ph = 0; ph < INCR_DEV_PHASES; ph++)
+            {
+                fprintf(s_devOut, " %s.wall=%.1f %s.thr=%d %s.join=%.1f",
+                    phases[ph], (double)p.m_phaseWall[ph] * usPerTick, phases[ph], p.m_phaseThreads[ph],
+                    phases[ph], (double)p.m_phaseLastJoin[ph] * usPerTick);
+            }
+
+            for (int w = 0; w < INCR_DEV_WORKS; w++)
+            {
+                fprintf(s_devOut, " %s=%.1f %s.end=%.1f %s.n=%lld",
+                    works[w], (double)p.m_workBusy[w] * usPerTick, works[w], (double)p.m_workEnd[w] * usPerTick,
+                    works[w], (long long)p.m_workCount[w]);
+            }
+        }
+
+        fprintf(s_devOut, "\n");
     }
 
     if (s.m_generation == 2 && s.m_hasCensus)
@@ -439,7 +552,16 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             // the OS timer here - only the clock ends this wait, so it must not be the inline one
             const int64_t ticksPerMicro = recycler->m_osTicksPerMicro;
             int64_t lastTick = minipal_hires_ticks();
-            int64_t limit = lastTick + ticksPerMicro * SatoriUtil::GcSpin();
+            // EXPERIMENT: while a blocking GC is in progress helpers may spin longer (gcBlockingSpin),
+            //             so that the next phase finds them awake and does not wake them one at a time.
+            int spinUs = SatoriUtil::GcSpin();
+            bool blockingSpin = SatoriUtil::BlockingSpin() > spinUs && recycler->IsBlockingPhase();
+            if (blockingSpin)
+            {
+                spinUs = SatoriUtil::BlockingSpin();
+            }
+
+            int64_t limit = lastTick + ticksPerMicro * spinUs;
 
             // We do not know how long YieldProcessor takes, it varies a lot between hardware.
             // Start with a short batch and keep doubling it, but only while batches take less than a microsecond.
@@ -468,6 +590,12 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                 }
 
                 lastTick = now;
+
+                // EXPERIMENT: the long spin ends with the blocking GC
+                if (blockingSpin && !recycler->IsBlockingPhase())
+                {
+                    break;
+                }
             }
             while (now < limit);
 
@@ -1889,6 +2017,13 @@ void SatoriRecycler::BlockingCollectImpl()
         YieldProcessor();
     }
 
+    // DEVLOG
+    if (DevLogEnabled())
+    {
+        memset((void*)&m_incrDev.m_prof, 0, sizeof(m_incrDev.m_prof));
+        DevStage(INCR_DEV_ST_START);
+    }
+
     m_gcState = GC_STATE_BLOCKED;
 
     // The heap has the most in use now, before this GC frees anything.
@@ -1972,12 +2107,18 @@ void SatoriRecycler::BlockingCollectImpl()
     // DEVLOG
     m_incrDev.m_condemnedRegions = m_condemnedRegionsCount;
 
+    // DEVLOG: stages of the pause
+    DevStage(INCR_DEV_ST_SWEPT);
     BlockingMark();
+    DevStage(INCR_DEV_ST_MARKED);
     Plan();
+    DevStage(INCR_DEV_ST_PLANNED);
     Relocate();
+    DevStage(INCR_DEV_ST_RELOCATED);
     // The relocation targets are taken, and the sources are not freed yet.
     NoteInUse();
     Update();
+    DevStage(INCR_DEV_ST_UPDATED);
 
 #if _DEBUG
     // The GC asked the trimmer to stop when it started, but only the conservative mode waits for it to stop. In the precise mode
@@ -2033,6 +2174,8 @@ void SatoriRecycler::BlockingCollectImpl()
 
     // The reported pause ends here, before telling EE and firing GCEnd/GCHeapStats - same as in the stock GC.
     m_blockingWorkEndTicks = minipal_hires_ticks();
+    // DEVLOG
+    DevStage(INCR_DEV_ST_END);
 
     // we may still have some deferred sweeping to do, but
     // that is unobservable to EE, so tell EE that we are done
@@ -4630,7 +4773,10 @@ void SatoriRecycler::PromoteSurvivedHandlesAndFreeRelocatedRegionsWorker()
 
                 sc.thread_number = p;
                 // promote gen1 handles
+                // DEVLOG
+                int64_t devStart = DevTicks();
                 GCScan::GcPromotionsGranted(1, 2, &sc);
+                DevWork(INCR_DEV_PH_FREE, INCR_DEV_W_PROMOTE, devStart);
             }
         );
     }
@@ -4673,7 +4819,10 @@ void SatoriRecycler::FreeRelocatedRegionsWorker()
         MaybeAskForHelp();
         do
         {
+            // DEVLOG
+            int64_t devStart = DevTicks();
             FreeLogicallyEmptyRegion(curRegion, /* hasMarks */ true);
+            DevWork(INCR_DEV_PH_FREE, INCR_DEV_W_FREE, devStart);
         } while ((curRegion = m_relocatedRegions->TryPopDrainOnly()));
     }
 }
@@ -5027,7 +5176,11 @@ void SatoriRecycler::Relocate()
     if (m_isRelocating)
     {
         int64_t startTicks = m_isIncrementalRelocation ? minipal_hires_ticks() : 0;
+        // DEVLOG
+        DevPhaseStart(INCR_DEV_PH_RELOCATE);
         RunWithHelp(&SatoriRecycler::RelocateWorker);
+        // DEVLOG
+        DevPhaseEnd(INCR_DEV_PH_RELOCATE);
         if (m_isIncrementalRelocation)
         {
             m_incrMeasuredTicks += minipal_hires_ticks() - startTicks;
@@ -5078,7 +5231,10 @@ void SatoriRecycler::RelocateWorker()
         MaybeAskForHelp();
         do
         {
+            // DEVLOG
+            int64_t devStart = DevTicks();
             RelocateRegion(curRegion);
+            DevWork(INCR_DEV_PH_RELOCATE, INCR_DEV_W_REGION, devStart);
         } while ((curRegion = m_relocatingRegions->TryPopDrainOnly()));
     }
 }
@@ -5110,6 +5266,8 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
         size_t objLimit = relocationSource->Start() + Satori::REGION_SIZE_GRANULARITY;
         size_t liveBytes = 0;
         SatoriObject* liveObj = relocationSource->FirstObject();
+        // DEVLOG
+        int64_t devLiveStart = DevTicks();
         do
         {
             liveObj = relocationSource->SkipUnmarked(liveObj);
@@ -5122,6 +5280,9 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
             liveBytes += size;
             liveObj = (SatoriObject*)(liveObj->Start() + size);
         } while (liveObj->Start() < objLimit);
+
+        // DEVLOG
+        DevWork(INCR_DEV_PH_RELOCATE, INCR_DEV_W_LIVE, devLiveStart);
 
         if (liveBytes == 0)
         {
@@ -5677,7 +5838,11 @@ void SatoriRecycler::Update()
 
     m_incrRootsStartTicks = (size_t)updateRootsStartTicks;
     m_incrRootsDoneTicks = (size_t)updateRootsStartTicks;
+    // DEVLOG
+    DevPhaseStart(INCR_DEV_PH_UPDATE);
     RunWithHelp(&SatoriRecycler::UpdateRootsWorker);
+    // DEVLOG
+    DevPhaseEnd(INCR_DEV_PH_UPDATE);
     if (m_isIncrementalRelocation)
     {
         m_incrMeasuredTicks += minipal_hires_ticks() - updateRootsStartTicks;
@@ -5732,7 +5897,11 @@ void SatoriRecycler::Update()
     // relocated regions can be freed after live regions are updated (since update gets new locations from relocated regions).
     // we will combine these two passes here after both prerequisites are complete.
     int64_t freeStartTicks = m_isIncrementalRelocation ? minipal_hires_ticks() : 0;
+    // DEVLOG
+    DevPhaseStart(INCR_DEV_PH_FREE);
     PromoteHandlesAndFreeRelocatedRegions();
+    // DEVLOG
+    DevPhaseEnd(INCR_DEV_PH_FREE);
     if (m_isIncrementalRelocation)
     {
         m_incrMeasuredTicks += minipal_hires_ticks() - freeStartTicks;
@@ -5772,10 +5941,15 @@ void SatoriRecycler::UpdateRootsWorker()
 
                 updatedRoots = true;
                 sc.thread_number = p;
+                // DEVLOG
+                int64_t devStart = DevTicks();
                 GCScan::GcScanHandles(UpdateFn</*isConservative*/ false>, m_condemnedGeneration, 2, &sc);
+                DevWork(INCR_DEV_PH_UPDATE, INCR_DEV_W_HANDLES, devStart);
             }
         );
 
+        // DEVLOG
+        int64_t devStacksStart = DevTicks();
         if (SatoriUtil::IsConservativeMode())
         {
             ConservativeScanScope scan(this);
@@ -5789,8 +5963,15 @@ void SatoriRecycler::UpdateRootsWorker()
 
         // the scan sets the thread that it crawls, if any.
         updatedRoots |= sc.thread_under_crawl != nullptr;
+        // DEVLOG: only the scans that crawled a thread
+        if (sc.thread_under_crawl != nullptr)
+        {
+            DevWork(INCR_DEV_PH_UPDATE, INCR_DEV_W_STACKS, devStacksStart);
+        }
 
         SatoriFinalizationQueue* fQueue = m_heap->FinalizationQueue();
+        // DEVLOG
+        int64_t devFqStart = DevTicks();
         if (fQueue->TryUpdateScanTicket(this->GetRootScanTicket()))
         {
             updatedRoots = true;
@@ -5808,6 +5989,9 @@ void SatoriRecycler::UpdateRootsWorker()
                     }
                 );
             }
+
+            // DEVLOG
+            DevWork(INCR_DEV_PH_UPDATE, INCR_DEV_W_FQ, devFqStart);
         }
 
         if (m_isIncrementalRelocation && updatedRoots)

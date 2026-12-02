@@ -485,6 +485,9 @@ private:
     double m_incrFitXY;
     // references to candidates that are recorded, per object in candidates
     double m_incrRefsPerObj;
+    // EXPERIMENT: decaying sums of recorded references and of objects in candidates, for the unbiased estimate (see gcIncrRelocSelect)
+    double m_incrRefsSum;
+    double m_incrObjsSum;
     int m_incrRootsSamples;
     int m_incrRefsSamples;
     // when nothing fits the budget, we relocate only occasionally, to see if that changed.
@@ -531,6 +534,62 @@ private:
     {
         volatile int64_t m_count[INCR_DEV_CLASSES];
         volatile int64_t m_free[INCR_DEV_CLASSES];
+    };
+
+    // DEVLOG: where the time of an incremental relocation goes. Phases are the parallel parts that it adds to the pause,
+    // the kinds of work are what threads do in them. (see DevWork)
+    enum IncrDevPhase
+    {
+        INCR_DEV_PH_RELOCATE,
+        INCR_DEV_PH_UPDATE,
+        INCR_DEV_PH_FREE,
+        INCR_DEV_PHASES
+    };
+
+    enum IncrDevWork
+    {
+        // relocating a source, all of it
+        INCR_DEV_W_REGION,
+        // the pass over a source that finds its live bytes (a part of the above)
+        INCR_DEV_W_LIVE,
+        INCR_DEV_W_HANDLES,
+        INCR_DEV_W_STACKS,
+        INCR_DEV_W_FQ,
+        INCR_DEV_W_RANGES,
+        INCR_DEV_W_REFS,
+        // promoting handles, which every Gen2 GC does
+        INCR_DEV_W_PROMOTE,
+        INCR_DEV_W_FREE,
+        INCR_DEV_WORKS
+    };
+
+    // DEVLOG: the stages of a blocking GC, to see where the pause goes
+    enum IncrDevStage
+    {
+        INCR_DEV_ST_START,
+        INCR_DEV_ST_SWEPT,
+        INCR_DEV_ST_MARKED,
+        INCR_DEV_ST_PLANNED,
+        INCR_DEV_ST_RELOCATED,
+        INCR_DEV_ST_UPDATED,
+        INCR_DEV_ST_END,
+        INCR_DEV_STAGES
+    };
+
+    // DEVLOG: ticks. Busy time is summed over the threads that did the work, the ends are from the start of the phase.
+    struct IncrDevProfile
+    {
+        int64_t m_stage[INCR_DEV_STAGES];
+        int64_t m_planTicks;
+        int m_workers;
+        int64_t m_phaseStart[INCR_DEV_PHASES];
+        int64_t m_phaseWall[INCR_DEV_PHASES];
+        size_t m_phaseSeq[INCR_DEV_PHASES];
+        volatile int m_phaseThreads[INCR_DEV_PHASES];
+        volatile size_t m_phaseLastJoin[INCR_DEV_PHASES];
+        volatile int64_t m_workBusy[INCR_DEV_WORKS];
+        volatile size_t m_workEnd[INCR_DEV_WORKS];
+        volatile int64_t m_workCount[INCR_DEV_WORKS];
     };
 
     struct DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) IncrSummaryShard
@@ -686,10 +745,21 @@ private:
         bool m_hasCensus;
         int64_t m_censusCount[2][INCR_DEV_CLASSES];
         int64_t m_censusFree[2][INCR_DEV_CLASSES];
+        // what selection estimated for what it selected
+        size_t m_selectedObjs;
+        double m_selectedRefsEstimate;
+        IncrDevProfile m_prof;
     };
 
     IncrDevStats m_incrDev;
     static bool DevLogEnabled();
+    // ticks, when profiling an incremental relocation, otherwise 0
+    int64_t DevTicks();
+    void DevStage(int stage);
+    void DevPhaseStart(int phase);
+    void DevPhaseEnd(int phase);
+    // a thread did a piece of work of the phase, from start (DevTicks) to now
+    void DevWork(int phase, int work, int64_t start);
     static int IncrDevClassify(SatoriRegion* region, bool gen1);
     static void IncrDevCount(IncrDevCensus& census, SatoriRegion* region, int cls);
     void IncrDevTakeCensus();

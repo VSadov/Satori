@@ -67,6 +67,8 @@ static const double INCR_FIT_DECAY = 0.95;
 static const double INCR_FIT_PRIOR_WEIGHT = 1;
 static const double INCR_FIT_WEIGHT_UP = 2;
 static const double INCR_FIT_UNITS_SCALE = 1000000;
+// EXPERIMENT: decay of the sums of references and objects, so references per object follow the last ~10 selections. (see gcIncrRelocSelect)
+static const double INCR_REFS_SUMS_DECAY = 0.9;
 
 void SatoriRecycler::InitializeIncrementalRelocation()
 {
@@ -97,6 +99,8 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     m_incrFitXX = 0;
     m_incrFitXY = 0;
     m_incrRefsPerObj = INCR_INITIAL_REFS_PER_OBJ;
+    m_incrRefsSum = 0;
+    m_incrObjsSum = 0;
     m_incrRootsSamples = 0;
     m_incrRefsSamples = 0;
     m_incrNoRoomCount = 0;
@@ -774,7 +778,9 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
     };
 
     // sources, best first, as long as the budget allows and more is needed
-    size_t unitsLeft = unitsBudget;
+    // EXPERIMENT: selection may take candidates for twice the budget, planning keeps what fits. (see gcIncrRelocSelect)
+    size_t selectBudget = SatoriUtil::IsIncrRelocSelectOver() ? unitsBudget * 2 : unitsBudget;
+    size_t unitsLeft = selectBudget;
     size_t selectedGain = 0;
     int skippedForBudget = 0;
     for (int i = 0; i < sourceCount && selectedGain < neededGain; i++)
@@ -807,7 +813,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
     m_incrDev.m_refsPerObj = refsPerObj;
     m_incrDev.m_unitsBudget = unitsBudget;
     m_incrDev.m_selectedGain = selectedGain;
-    m_incrDev.m_selectedUnits = unitsBudget - unitsLeft;
+    m_incrDev.m_selectedUnits = selectBudget - unitsLeft;
     m_incrDev.m_skippedForBudget = skippedForBudget;
     m_incrDev.m_stopReason = neededGain == 0 ? 0 : unitsBudget == 0 ? 3 : selectedGain >= neededGain ? 1 : 2;
     m_incrDev.m_probe = false;
@@ -903,6 +909,8 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
     m_incrDev.m_selectedSources = m_incrSourceCount;
     m_incrDev.m_targetsFound = targetCount;
     m_incrDev.m_targetsSelected = m_incrTargetCount;
+    m_incrDev.m_selectedObjs = m_incrSelectedObjs;
+    m_incrDev.m_selectedRefsEstimate = (double)m_incrSelectedObjs * refsPerObj;
     m_incrDev.m_selectedGen1Sources = 0;
     if (DevLogEnabled())
     {
@@ -1113,7 +1121,19 @@ void SatoriRecycler::PlanIncrementalRelocation()
             refsPerObj = max(refsPerObj, m_incrRefsPerObj * 2);
         }
 
-        IncrCalibrate(m_incrRefsPerObj, m_incrRefsSamples, min(max(refsPerObj, 0.25), 64.0));
+        if (SatoriUtil::IsIncrRelocSelectSums())
+        {
+            // EXPERIMENT: references over objects of the last several selections. The ratio for one selection varies a lot,
+            // the cautious average follows its highs, while selection needs the total. (see gcIncrRelocSelect)
+            m_incrRefsSum = m_incrRefsSum * INCR_REFS_SUMS_DECAY + refsPerObj * (double)m_incrSelectedObjs;
+            m_incrObjsSum = m_incrObjsSum * INCR_REFS_SUMS_DECAY + (double)m_incrSelectedObjs;
+            m_incrRefsPerObj = min(max(m_incrRefsSum / m_incrObjsSum, 0.25), 64.0);
+            m_incrRefsSamples++;
+        }
+        else
+        {
+            IncrCalibrate(m_incrRefsPerObj, m_incrRefsSamples, min(max(refsPerObj, 0.25), 64.0));
+        }
     }
 
     IncrCandidates& candidates = *m_incrCandidates;
@@ -1258,6 +1278,7 @@ void SatoriRecycler::PlanIncrementalRelocation()
     m_incrDev.m_copiedBytes = 0;
     m_incrDev.m_measuredUs = 0;
     m_incrDev.m_rootsUs = 0;
+    m_incrDev.m_prof.m_planTicks = minipal_hires_ticks() - startTicks;
     // DEVLOG-END
 
     m_incrSourceCount = 0;
@@ -1331,6 +1352,8 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
         }
 
         IncrCopyRange& range = copyRanges[i];
+        // DEVLOG
+        int64_t devStart = DevTicks();
         SatoriObject* o = (SatoriObject*)range.m_start;
         while (o->Start() < range.m_end)
         {
@@ -1338,6 +1361,9 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
             range.m_region->UpdatePointersInObject(o, size, updateQueue);
             o = (SatoriObject*)(o->Start() + size);
         }
+
+        // DEVLOG
+        DevWork(INCR_DEV_PH_UPDATE, INCR_DEV_W_RANGES, devStart);
     }
 
     updateQueue.Flush();
@@ -1355,6 +1381,8 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
         SatoriWorkChunk* doneLast = chunk;
         do
         {
+            // DEVLOG
+            int64_t devStart = DevTicks();
             size_t count = chunk->Count();
             for (size_t i = 0; i < count; i++)
             {
@@ -1387,6 +1415,8 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
 
             chunk->SetNext(doneFirst);
             doneFirst = chunk;
+            // DEVLOG
+            DevWork(INCR_DEV_PH_UPDATE, INCR_DEV_W_REFS, devStart);
         } while ((chunk = m_recordedRefs.TryPop()));
 
         m_heap->Allocator()->ReturnWorkChunks(doneFirst, doneLast);
