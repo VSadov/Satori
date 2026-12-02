@@ -5268,6 +5268,9 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
         SatoriObject* liveObj = relocationSource->FirstObject();
         // DEVLOG
         int64_t devLiveStart = DevTicks();
+        // This is the first pass over the live objects of a sparse region and it waits on their headers, like a sweep.
+        SatoriRegion::SweepPrefetcher livePrefetcher;
+        relocationSource->SweepPrefetchStart(livePrefetcher, liveObj);
         do
         {
             liveObj = relocationSource->SkipUnmarked(liveObj);
@@ -5276,6 +5279,7 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
                 break;
             }
 
+            relocationSource->SweepPrefetchAdvance(livePrefetcher, liveObj);
             size_t size = liveObj->Size();
             liveBytes += size;
             liveObj = (SatoriObject*)(liveObj->Start() + size);
