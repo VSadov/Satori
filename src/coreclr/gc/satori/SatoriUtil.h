@@ -788,7 +788,7 @@ public:
     static int IncrRelocMaxSources()
     {
         int64_t n = GCConfig::GetIncrRelocMaxSources();
-        return n <= 0 ? 255 : (int)min(n, (int64_t)INT32_MAX);
+        return n <= 0 ? 1023 : (int)min(n, (int64_t)INT32_MAX);
     }
 
     // DOTNET_gcIncrRelocSelfFit (experimental)
@@ -848,7 +848,8 @@ public:
     }
 
     // DOTNET_gcBlockingSpin (experimental)
-    // How long idle helpers spin while a blocking GC is in progress. 0 - same as gcSpin.
+    // How long idle helpers spin while a blocking GC is in progress. 0 - same as gcSpin. (default 1 ms)
+    // Helpers that spin through a blocking GC join the next phase at once, instead of waking one by one.
     static int BlockingSpin()
     {
         return (int)GCConfig::GetBlockingSpin();
