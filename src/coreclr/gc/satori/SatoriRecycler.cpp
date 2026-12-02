@@ -213,6 +213,7 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
     m_forceCompact = false;
     m_forceTrim = false;
     m_forceBlocking = false;
+    m_isInduced = false;
 
     m_estimatedEphemeralReclaim = 0;
     m_estimatedTenuredReclaim = 0;
@@ -729,6 +730,11 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
         {
             reason = gc_reason::reason_induced;
         }
+
+        // reason_induced_noforce does not count - such a GC only starts when it is time anyway.
+        m_isInduced = reason == gc_reason::reason_induced ||
+                      reason == gc_reason::reason_induced_compacting ||
+                      reason == gc_reason::reason_induced_aggressive;
         FIRE_EVENT(GCTriggered, (uint32_t)reason);
 
         m_trimmer->SetStopSuggested();
@@ -1548,7 +1554,17 @@ void SatoriRecycler::AdjustHeuristics()
     // of the ephemeral occupancy, i.e. when the estimated ephemeral footprint grows to SatoriUtil::Gen1Target().
     // NOTE: after gen2 ephemeralOccupancy is 0. GC.Collect can also see small gen1 size.
     //       that is ok to happen occasionally as we have min limits and smoothing.
-    size_t newGen1Budget = max((size_t)MIN_GEN1_BUDGET, ephemeralOccupancy * (SatoriUtil::Gen1Target() - 100) / 100);
+    //       The occupancies are from the previous GC though, thus a gen2 GC still sees the ephemeral occupancy that it
+    //       is about to promote. That is our usual "same as before" guess, but an induced gen2 is not timed by the budget
+    //       and may come when a phase of the app ends, thus what it sees may say little about what comes next.
+    //       After an induced gen2 we size the budget as if the ephemeral occupancy were 0.
+    size_t budgetEphemeralOccupancy = ephemeralOccupancy;
+    if (m_condemnedGeneration == 2 && m_isInduced)
+    {
+        budgetEphemeralOccupancy = 0;
+    }
+
+    size_t newGen1Budget = max((size_t)MIN_GEN1_BUDGET, budgetEphemeralOccupancy * (SatoriUtil::Gen1Target() - 100) / 100);
 
     // TUNING: any reasons we might want smaller budget?
     // alternatively we allow gen1 allocs up to 1/16 of total limit.

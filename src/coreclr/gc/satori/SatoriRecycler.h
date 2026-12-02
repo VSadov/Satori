@@ -332,6 +332,8 @@ private:
     // the current GC accepted a trim request, see TryStartGC
     bool m_forceTrim;
     bool m_forceBlocking;
+    // the current GC was forced by GC.Collect or the like, see TryStartGC
+    bool m_isInduced;
     bool m_isLowLatencyMode;
     bool m_promoteAllRegions;
     volatile int m_barrierState;
