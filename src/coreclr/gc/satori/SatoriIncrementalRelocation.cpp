@@ -107,9 +107,13 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     m_incrGen1Summary = nullptr;
     m_incrCandidates = nullptr;
     m_incrSummaryShardCount = 0;
+    memset(&m_incrDev, 0, sizeof(m_incrDev));
+    // DEVLOG: opens the log, if asked, while there is only one thread
+    DevLogEnabled();
     // The summary is allocated when low latency mode is first seen. (see IncrStartSummarizing)
+    // DEVLOG: or when logging, so that the census is there in every mode.
     if (SatoriUtil::IsIncrementalRelocation() &&
-        (SatoriUtil::IsLowLatencyMode() || SatoriUtil::IsIncrementalRelocationInNormalMode()))
+        (SatoriUtil::IsLowLatencyMode() || SatoriUtil::IsIncrementalRelocationInNormalMode() || DevLogEnabled()))
     {
         IncrStartSummarizing();
     }
@@ -354,6 +358,88 @@ void SatoriRecycler::IncrEvaluateRegion(SatoriRegion* region, double refsPerObj,
     info.m_isTarget = !gen1 && bucket >= INCR_MIN_TARGET_BUCKET;
 }
 
+// DEVLOG: the first reason why IncrEvaluateRegion would not take the region as a source, or INCR_DEV_SOURCE.
+int SatoriRecycler::IncrDevClassify(SatoriRegion* region, bool gen1)
+{
+    if (region->IsLarge())
+    {
+        return INCR_DEV_LARGE;
+    }
+
+    if (!gen1 && (region->IsDemoted() || region->HasUnmarkedDemotedObjects()))
+    {
+        return INCR_DEV_DEMOTED;
+    }
+
+    if (region->IsAttachedToAllocatingOwner())
+    {
+        return INCR_DEV_ATTACHED;
+    }
+
+    if (region->IsPinnedByMark())
+    {
+        return INCR_DEV_PINNED_NOW;
+    }
+
+    if (region->SweepsSinceLastAllocation() == 0)
+    {
+        return INCR_DEV_FRESH;
+    }
+
+    if (region->ObjCount() == 0)
+    {
+        return INCR_DEV_NO_OBJECTS;
+    }
+
+    size_t occupancy = region->Occupancy();
+    if (occupancy > Satori::REGION_SIZE_GRANULARITY / 2)
+    {
+        return INCR_DEV_OVER_HALF;
+    }
+
+    if (region->GetMaxFreeBucket() >= SatoriUtil::BucketForAlloc(occupancy) && !SatoriUtil::IsIncrRelocSelfFit())
+    {
+        return INCR_DEV_SELF_FIT;
+    }
+
+    if (region->HasPinnedObjects() || region->WasPinnedByMark())
+    {
+        return INCR_DEV_PINNED;
+    }
+
+    return INCR_DEV_SOURCE;
+}
+
+void SatoriRecycler::IncrDevCount(IncrDevCensus& census, SatoriRegion* region, int cls)
+{
+    Interlocked::ExchangeAdd64(&census.m_count[cls], (int64_t)1);
+    size_t occupancy = region->Occupancy();
+    if (!region->IsLarge() && occupancy < Satori::REGION_SIZE_GRANULARITY)
+    {
+        Interlocked::ExchangeAdd64(&census.m_free[cls], (int64_t)(Satori::REGION_SIZE_GRANULARITY - occupancy));
+    }
+}
+
+void SatoriRecycler::IncrDevTakeCensus()
+{
+    for (int c = 0; c < INCR_DEV_CLASSES; c++)
+    {
+        m_incrDev.m_censusCount[0][c] = 0;
+        m_incrDev.m_censusFree[0][c] = 0;
+        m_incrDev.m_censusCount[1][c] = 0;
+        m_incrDev.m_censusFree[1][c] = 0;
+        for (int s = 0; s < m_incrSummaryShardCount; s++)
+        {
+            m_incrDev.m_censusCount[0][c] += m_incrSummary[s].m_devCensus.m_count[c];
+            m_incrDev.m_censusFree[0][c] += m_incrSummary[s].m_devCensus.m_free[c];
+            m_incrDev.m_censusCount[1][c] += m_incrGen1Summary[s].m_devCensus.m_count[c];
+            m_incrDev.m_censusFree[1][c] += m_incrGen1Summary[s].m_devCensus.m_free[c];
+        }
+    }
+
+    m_incrDev.m_hasCensus = true;
+}
+
 static void IncrSpinLockEnter(volatile int* lock)
 {
     while (Interlocked::CompareExchange(lock, 1, 0) != 0)
@@ -407,6 +493,13 @@ void SatoriRecycler::IncrSummarizeRegion(SatoriRegion* region)
     SatoriIncrRegionInfo info;
     IncrEvaluateRegion(region, m_incrRefsPerObj, /* gen1 */ false, info);
     bool isLarge = region->IsLarge();
+
+    // DEVLOG
+    if (DevLogEnabled())
+    {
+        IncrDevCount(m_incrSummary[IncrSummaryShardIndex(m_incrSummaryShardCount)].m_devCensus, region, IncrDevClassify(region, false));
+    }
+
     if (isLarge || info.m_isSource || info.m_isTarget)
     {
         IncrSummaryShard& shard = m_incrSummary[IncrSummaryShardIndex(m_incrSummaryShardCount)];
@@ -446,6 +539,13 @@ void SatoriRecycler::IncrSummarizeGen1Region(SatoriRegion* region)
 
     SatoriIncrRegionInfo info;
     IncrEvaluateRegion(region, m_incrRefsPerObj, /* gen1 */ true, info);
+
+    // DEVLOG
+    if (DevLogEnabled())
+    {
+        IncrDevCount(m_incrGen1Summary[IncrSummaryShardIndex(m_incrSummaryShardCount)].m_devCensus, region, IncrDevClassify(region, true));
+    }
+
     if (info.m_isSource)
     {
         IncrSourceShard& shard = m_incrGen1Summary[IncrSummaryShardIndex(m_incrSummaryShardCount)];
@@ -491,6 +591,8 @@ void SatoriRecycler::IncrGen1SummaryReset()
     {
         m_incrGen1Summary[s].m_sourceCount = 0;
         m_incrGen1Summary[s].m_eligibleGain = 0;
+        // DEVLOG
+        memset((void*)&m_incrGen1Summary[s].m_devCensus, 0, sizeof(IncrDevCensus));
     }
 }
 
@@ -507,6 +609,9 @@ void SatoriRecycler::IncrSummaryReset()
         {
             shard.m_targetCounts[b] = 0;
         }
+
+        // DEVLOG
+        memset((void*)&shard.m_devCensus, 0, sizeof(IncrDevCensus));
     }
 }
 
@@ -522,6 +627,13 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
     m_incrTargetCount = 0;
     m_incrSelectedObjs = 0;
     m_incrSelectionDone = false;
+    m_incrDev.m_selected = false;
+
+    // DEVLOG: the census is taken in every mode that keeps the summary
+    if (m_condemnedGeneration == 2 && m_incrSummary != nullptr && DevLogEnabled())
+    {
+        IncrDevTakeCensus();
+    }
 
     // the summary exists only when incremental relocation is enabled, from the first time low latency mode is seen.
     // Only low latency mode relocates incrementally, since it does not relocate regularly.
@@ -551,6 +663,9 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
     size_t largeRegions = 0;
     double refsPerObj = m_incrRefsPerObj;
 
+    int summarySources = 0;
+    int summaryGen1Sources = 0;
+
     // Merge the shards. Pushes may still happen (direct Gen2 allocations), so the locks.
     // Most shards of a small heap are empty, which is seen without the lock. A region pushed right now could be missed.
     int (*shardTargets)[INCR_TARGET_BUCKETS] = candidates.m_scratch.m_select.m_shardTargets;
@@ -577,6 +692,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
             IncrHeapInsertSmallest(sources, sourceCount, m_incrMaxSources, shard.m_sources[i]);
         }
 
+        summarySources += shard.m_sourceCount;
         eligibleGain += shard.m_eligibleGain;
         largeRegions += shard.m_largeRegions;
         IncrSpinLockLeave(&shard.m_lock);
@@ -597,6 +713,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
             IncrHeapInsertSmallest(sources, sourceCount, m_incrMaxSources, shard.m_sources[i]);
         }
 
+        summaryGen1Sources += shard.m_sourceCount;
         eligibleGain += shard.m_eligibleGain;
         IncrSpinLockLeave(&shard.m_lock);
     }
@@ -659,6 +776,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
     // sources, best first, as long as the budget allows and more is needed
     size_t unitsLeft = unitsBudget;
     size_t selectedGain = 0;
+    int skippedForBudget = 0;
     for (int i = 0; i < sourceCount && selectedGain < neededGain; i++)
     {
         size_t objCount = sources[i].m_objCount;
@@ -666,12 +784,34 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         if (cost > unitsLeft)
         {
             // maybe a cheaper one will fit
+            skippedForBudget++;
             continue;
         }
 
         unitsLeft -= cost;
         selectedGain += select(i);
     }
+
+    // DEVLOG-BEGIN
+    m_incrDev.m_selected = true;
+    m_incrDev.m_summarySources = summarySources;
+    m_incrDev.m_summaryGen1Sources = summaryGen1Sources;
+    m_incrDev.m_mergedSources = sourceCount;
+    m_incrDev.m_eligibleGain = eligibleGain;
+    m_incrDev.m_gen2Space = gen2Space;
+    m_incrDev.m_toleratedBacklog = toleratedBacklog;
+    m_incrDev.m_neededGain = neededGain;
+    m_incrDev.m_budgetUs = budgetUs;
+    m_incrDev.m_fixedUs = fixedUs;
+    m_incrDev.m_usPerUnit = m_incrUsPerUnit;
+    m_incrDev.m_refsPerObj = refsPerObj;
+    m_incrDev.m_unitsBudget = unitsBudget;
+    m_incrDev.m_selectedGain = selectedGain;
+    m_incrDev.m_selectedUnits = unitsBudget - unitsLeft;
+    m_incrDev.m_skippedForBudget = skippedForBudget;
+    m_incrDev.m_stopReason = neededGain == 0 ? 0 : unitsBudget == 0 ? 3 : selectedGain >= neededGain ? 1 : 2;
+    m_incrDev.m_probe = false;
+    // DEVLOG-END
 
     // Nothing fits the budget, which could be the model being off, since it learns only from relocations.
     // Once in a while relocate the cheapest candidate anyway, to see if that is still so.
@@ -698,6 +838,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         select(cheapest);
         // a probe may use a bit more than expected, but not much more.
         unitsBudget = cheapestCost * 2;
+        m_incrDev.m_probe = true;
     }
 
     // Recording is abandoned when there are far more references than the budget allows updating.
@@ -757,6 +898,20 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
             candidates.m_targets[m_incrTargetCount++] = region;
         }
     }
+
+    // DEVLOG-BEGIN
+    m_incrDev.m_selectedSources = m_incrSourceCount;
+    m_incrDev.m_targetsFound = targetCount;
+    m_incrDev.m_targetsSelected = m_incrTargetCount;
+    m_incrDev.m_selectedGen1Sources = 0;
+    if (DevLogEnabled())
+    {
+        for (int i = 0; i < m_incrSourceCount; i++)
+        {
+            m_incrDev.m_selectedGen1Sources += candidates.m_sources[i]->Generation() == 1;
+        }
+    }
+    // DEVLOG-END
 
     // planning will decide how to relocate, even if there are no candidates.
     m_incrSelectionDone = true;
@@ -972,6 +1127,7 @@ void SatoriRecycler::PlanIncrementalRelocation()
     // recorded references to the candidates that are not relocated. Updating still goes through these.
     size_t skippedRefs = 0;
 
+    int unmovable = 0;
     for (int i = 0; i < m_incrSourceCount; i++)
     {
         SatoriRegion* region = candidates.m_sources[i];
@@ -987,6 +1143,7 @@ void SatoriRecycler::PlanIncrementalRelocation()
         if (region->IsUnmovable())
         {
             skippedRefs += refs;
+            unmovable++;
             continue;
         }
 
@@ -1008,6 +1165,7 @@ void SatoriRecycler::PlanIncrementalRelocation()
         order[i] = i;
     }
 
+    int keptBeforeBudget = keepCount;
     if (keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF > m_incrUnitsBudget)
     {
         // the most efficient first, so the least efficient are at the end
@@ -1031,6 +1189,8 @@ void SatoriRecycler::PlanIncrementalRelocation()
     // Recorded locations of references to the rest are skipped.
     memset(candidates.m_keep, 0, sizeof(candidates.m_keep));
     int relocatingCount = 0;
+    int notInQueue = 0;
+    size_t plannedGain = 0;
     for (int i = 0; i < keepCount; i++)
     {
         // The candidate is in the tenured queue, or in the ephemeral one if it is Gen1. It must be taken out, to not be treated as staying.
@@ -1043,12 +1203,14 @@ void SatoriRecycler::PlanIncrementalRelocation()
             m_relocatingRegions->Push(region);
             candidates.m_keep[index + 1] = true;
             relocatingCount++;
+            plannedGain += keepGain[order[i]];
         }
         else
         {
             size_t refs = (size_t)candidates.m_sourceRefs[index];
             keepTotalCost -= IncrRelocationCost(candidates.m_sourceObjs[index], candidates.m_sourceBytes[index], refs);
             skippedRefs += refs;
+            notInQueue++;
         }
     }
 
@@ -1081,6 +1243,23 @@ void SatoriRecycler::PlanIncrementalRelocation()
         FreeRecordedRefs();
     }
 
+    // DEVLOG-BEGIN
+    m_incrDev.m_recordedRefs = recorded;
+    m_incrDev.m_maxRecordedRefs = m_incrMaxRecordedRefs;
+    m_incrDev.m_abandonReason = reason;
+    m_incrDev.m_unmovable = unmovable;
+    m_incrDev.m_droppedForBudget = keptBeforeBudget - keepCount;
+    m_incrDev.m_notInQueue = notInQueue;
+    m_incrDev.m_relocating = relocatingCount;
+    m_incrDev.m_plannedUnits = m_isRelocating ? m_incrPlannedUnits : 0;
+    m_incrDev.m_plannedGain = plannedGain;
+    m_incrDev.m_predictedUs = m_isRelocating ? m_incrRootsUs + m_incrOverheadUs + m_incrPlannedUnits * m_incrUsPerUnit : 0;
+    m_incrDev.m_emptyAtRelocation = 0;
+    m_incrDev.m_copiedBytes = 0;
+    m_incrDev.m_measuredUs = 0;
+    m_incrDev.m_rootsUs = 0;
+    // DEVLOG-END
+
     m_incrSourceCount = 0;
     m_incrTargetCount = 0;
     m_incrSelectionDone = false;
@@ -1092,6 +1271,10 @@ void SatoriRecycler::CalibrateIncrementalRelocation()
     double usPerTick = 1000000.0 / (double)minipal_hires_tick_frequency();
     double measuredUs = (double)m_incrMeasuredTicks * usPerTick;
     double rootsUs = (double)(m_incrRootsDoneTicks - m_incrRootsStartTicks) * usPerTick;
+    // DEVLOG-BEGIN
+    m_incrDev.m_measuredUs = measuredUs;
+    m_incrDev.m_rootsUs = rootsUs;
+    // DEVLOG-END
 
     // The roots part is measured. The rest is the overhead of a relocation plus what is per unit, fitted as a line.
     IncrCalibrate(m_incrRootsUs, m_incrRootsSamples, max(rootsUs, 1.0));

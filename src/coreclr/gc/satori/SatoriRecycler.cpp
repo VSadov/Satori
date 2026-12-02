@@ -54,6 +54,119 @@
 
 static const int MIN_GEN1_BUDGET = 2 * Satori::REGION_SIZE_GRANULARITY;
 
+// DEVLOG-BEGIN: SATORI_LOG_DIR sends per GC lines to <dir>\satori-<pid>.log. (experiment instrumentation, Windows only)
+// Buffered, and written by the GC thread after the EE is restarted, so that logging is not in the pauses.
+static FILE* s_devOut = nullptr;
+static int s_devState = 0; // 0 - not checked, 1 - on, 2 - off
+
+bool SatoriRecycler::DevLogEnabled()
+{
+    if (s_devState == 0)
+    {
+        const char* dir = getenv("SATORI_LOG_DIR");
+        FILE* f = nullptr;
+        if (dir != nullptr && dir[0] != 0)
+        {
+            char path[512];
+            snprintf(path, sizeof(path), "%s\\satori-%u.log", dir, (unsigned)GCToOSInterface::GetCurrentProcessId());
+            f = fopen(path, "a");
+            if (f != nullptr)
+            {
+                setvbuf(f, nullptr, _IOFBF, 1 << 16);
+            }
+        }
+
+        s_devOut = f;
+        s_devState = f != nullptr ? 1 : 2;
+    }
+
+    return s_devState == 1;
+}
+
+void SatoriRecycler::DevCaptureGc(IncrDevStats& snapshot, size_t pauseUsecs)
+{
+    if (!DevLogEnabled())
+    {
+        return;
+    }
+
+    IncrDevStats& d = m_incrDev;
+    d.m_tMs = GetNowMillis() - m_startMillis;
+    d.m_gcIndex = (size_t)GlobalGcIndex();
+    d.m_generation = m_prevCondemnedGeneration;
+    d.m_lowLatency = IsLowLatencyMode();
+    d.m_concurrent = m_CurrentGcInfo != nullptr && m_CurrentGcInfo->m_concurrent;
+    d.m_promoteAll = m_promoteAllRegions;
+    d.m_forceCompact = m_forceCompact;
+    d.m_relocKind = m_isRelocating ? (m_isIncrementalRelocation ? 2 : 1) : 0;
+    d.m_pauseUs = pauseUsecs;
+    d.m_postInUse = m_heap->InUseBytes();
+    d.m_postCommitted = m_heap->GetBytesCommitted();
+    snapshot = d;
+
+    // the next GC may not select. then it should not look like it did.
+    d.m_selected = false;
+    d.m_hasCensus = false;
+    d.m_relocatedRegions = 0;
+}
+
+void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
+{
+    if (!DevLogEnabled())
+    {
+        return;
+    }
+
+    const double MB = 1024.0 * 1024.0;
+    fprintf(s_devOut,
+        "GC t=%zu idx=%zu gen=%d ll=%d conc=%d pa=%d fc=%d reloc=%d pause=%zu "
+        "g1r=%zu g2r=%zu occ0=%.1f occ1=%.1f occ2=%.1f inuse=%.1f commit=%.1f postInuse=%.1f postCommit=%.1f "
+        "cond=%zu estRecl=%.1f desRecl=%.1f relActual=%.1f regPlanned=%d relocated=%zu\n",
+        s.m_tMs, s.m_gcIndex, s.m_generation, (int)s.m_lowLatency, (int)s.m_concurrent, (int)s.m_promoteAll, (int)s.m_forceCompact,
+        s.m_relocKind, s.m_pauseUs,
+        s.m_preGen1Regions, s.m_preGen2Regions, s.m_preOccupancy[0] / MB, s.m_preOccupancy[1] / MB, s.m_preOccupancy[2] / MB,
+        s.m_preInUse / MB, s.m_preCommitted / MB, s.m_postInUse / MB, s.m_postCommitted / MB,
+        s.m_condemnedRegions, s.m_estimatedReclaim / MB, s.m_desiredReclaim / MB, s.m_relocatableActual / MB,
+        (int)s.m_regularPlanned, s.m_relocatedRegions);
+
+    if (s.m_generation == 2 && s.m_selected)
+    {
+        fprintf(s_devOut,
+            "INCR t=%zu idx=%zu sumSrc=%d sumG1Src=%d merged=%d elig=%.1f g2space=%.1f tol=%.1f need=%.1f "
+            "budget=%.0f fixed=%.0f usPerKUnit=%.4f refsPerObj=%.2f unitsBudget=%zu "
+            "sel=%d selG1=%d selGain=%.1f selUnits=%zu skipBudget=%d stop=%d probe=%d tgtFound=%d tgtSel=%d "
+            "recRefs=%lld maxRefs=%zu abandon=%d unmov=%d dropBudget=%d notInQ=%d relocating=%d plannedUnits=%zu plannedGain=%.1f "
+            "predUs=%.0f measUs=%.0f rootsUs=%.0f empty=%d copied=%.1f\n",
+            s.m_tMs, s.m_gcIndex, s.m_summarySources, s.m_summaryGen1Sources, s.m_mergedSources,
+            s.m_eligibleGain / MB, s.m_gen2Space / MB, s.m_toleratedBacklog / MB, s.m_neededGain / MB,
+            s.m_budgetUs, s.m_fixedUs, s.m_usPerUnit * 1000, s.m_refsPerObj, s.m_unitsBudget,
+            s.m_selectedSources, s.m_selectedGen1Sources, s.m_selectedGain / MB, s.m_selectedUnits, s.m_skippedForBudget,
+            s.m_stopReason, (int)s.m_probe, s.m_targetsFound, s.m_targetsSelected,
+            (long long)s.m_recordedRefs, s.m_maxRecordedRefs, s.m_abandonReason, s.m_unmovable, s.m_droppedForBudget,
+            s.m_notInQueue, s.m_relocating, s.m_plannedUnits, s.m_plannedGain / MB,
+            s.m_predictedUs, s.m_measuredUs, s.m_rootsUs, s.m_emptyAtRelocation, s.m_copiedBytes / MB);
+    }
+
+    if (s.m_generation == 2 && s.m_hasCensus)
+    {
+        static const char* names[INCR_DEV_CLASSES] =
+            { "large", "demoted", "attached", "pinnedNow", "fresh", "noObjs", "overHalf", "selfFit", "pinned", "source" };
+        for (int g = 0; g < 2; g++)
+        {
+            fprintf(s_devOut, "CENSUS t=%zu idx=%zu gen=%d", s.m_tMs, s.m_gcIndex, g == 0 ? 2 : 1);
+            for (int c = 0; c < INCR_DEV_CLASSES; c++)
+            {
+                fprintf(s_devOut, " %s=%lld/%.1f", names[c], (long long)s.m_censusCount[g][c], s.m_censusFree[g][c] / MB);
+            }
+
+            fprintf(s_devOut, "\n");
+        }
+    }
+
+    fflush(s_devOut);
+}
+// DEVLOG-END
+
 // Publishes the barrier state to the barriers via the g_write_watch_table slot.
 // When EE is suspended, the EE may also switch to barrier code specialized for the state.
 void ToggleWriteBarrier(int barrierState, bool eeSuspended)
@@ -1675,12 +1788,17 @@ void SatoriRecycler::BlockingCollect1()
     int64_t totalPauseUsecs = m_gcAccmulatingDurationUsecs[1] + m_gcAccmulatingDurationUsecs[2];
     m_CurrentGcInfo->m_pausePercentage = fromStartMillis != 0 ? (uint32_t)(totalPauseUsecs * 10 / fromStartMillis) : 0;
 
+    // DEVLOG
+    IncrDevStats devSnapshot;
+    DevCaptureGc(devSnapshot, blockingDuration / m_osTicksPerMicro);
+
     m_CurrentGcInfo = nullptr;
     UpdateGcCounters(blockingStart);
 
     // restart VM
     GCToEEInterface::RestartEE(true);
     SatoriUtil::RestoreCurrentThreadPriority(priority);
+    DevWriteGc(devSnapshot);
 }
 
 NOINLINE
@@ -1703,12 +1821,17 @@ void SatoriRecycler::BlockingCollect2()
     int64_t totalPauseUsecs = m_gcAccmulatingDurationUsecs[1] + m_gcAccmulatingDurationUsecs[2];
     m_CurrentGcInfo->m_pausePercentage = fromStartMillis != 0 ? (uint32_t)(totalPauseUsecs * 10 / fromStartMillis) : 0;
 
+    // DEVLOG
+    IncrDevStats devSnapshot;
+    DevCaptureGc(devSnapshot, blockingDuration / m_osTicksPerMicro);
+
     m_CurrentGcInfo = nullptr;
     UpdateGcCounters(blockingStart);
 
     // restart VM
     GCToEEInterface::RestartEE(true);
     SatoriUtil::RestoreCurrentThreadPriority(priority);
+    DevWriteGc(devSnapshot);
 }
 
 NOINLINE
@@ -1817,6 +1940,19 @@ void SatoriRecycler::BlockingCollectImpl()
     //       but we have only vague idea of how much of that is alive until we mark. And if we
     //       need to guess, we'd guess "same as before" - thus counts at last GC are close enough.
     AdjustHeuristics();
+
+    // DEVLOG-BEGIN
+    if (DevLogEnabled())
+    {
+        m_incrDev.m_preGen1Regions = Gen1RegionCount();
+        m_incrDev.m_preGen2Regions = Gen2RegionCount();
+        m_incrDev.m_preOccupancy[0] = m_occupancy[0];
+        m_incrDev.m_preOccupancy[1] = m_occupancy[1];
+        m_incrDev.m_preOccupancy[2] = m_occupancy[2];
+        m_incrDev.m_preInUse = m_heap->InUseBytes();
+        m_incrDev.m_preCommitted = m_heap->GetBytesCommitted();
+    }
+    // DEVLOG-END
     
     // Here we know if the next GC will surely be a full GC.
     int newBarrierState = m_nextGcIsFullGc ? BARRIER_STATE_SKIPPING_CARDS : BARRIER_STATE_NOT_CONCURRENT;
@@ -1833,6 +1969,8 @@ void SatoriRecycler::BlockingCollectImpl()
     m_condemnedRegionsCount = m_condemnedGeneration == 2 ?
         RegionCount() :
         Gen1RegionCount();
+    // DEVLOG
+    m_incrDev.m_condemnedRegions = m_condemnedRegionsCount;
 
     BlockingMark();
     Plan();
@@ -4586,7 +4724,7 @@ void SatoriRecycler::Plan()
     // gen1 is always rebuilt, clear counters
     m_occupancyAcc[1] = 0;
     m_estimatedEphemeralReclaim = 0;
-    if (m_incrSummary == nullptr && SatoriUtil::IsIncrementalRelocation() && IsIncrementalRelocationMode())
+    if (m_incrSummary == nullptr && SatoriUtil::IsIncrementalRelocation() && (IsIncrementalRelocationMode() || DevLogEnabled()))
     {
         IncrStartSummarizing();
     }
@@ -4645,6 +4783,13 @@ void SatoriRecycler::Plan()
         }
     }
 
+    // DEVLOG-BEGIN
+    m_incrDev.m_estimatedReclaim = estimatedReclaim;
+    m_incrDev.m_desiredReclaim = desiredReclaim;
+    m_incrDev.m_relocatableActual = 0;
+    m_incrDev.m_regularPlanned = false;
+    // DEVLOG-END
+
     if (m_isRelocating == false)
     {
         // This is the case when we do not do regular relocation (low latency mode or gcRelocatingGen2=0).
@@ -4688,6 +4833,10 @@ void SatoriRecycler::Plan()
     // Check again if it we are still meeting the relocation criteria.
     size_t relocatableActual = m_estimatedEphemeralReclaim;
     m_estimatedEphemeralReclaim = 0;
+    // DEVLOG-BEGIN
+    m_incrDev.m_relocatableActual = relocatableActual;
+    m_incrDev.m_regularPlanned = relocatableActual > desiredReclaim;
+    // DEVLOG-END
 
     // This can happen when we are too optimistic about preswept candidates
     // and they did not result in 1/2 reclaim as we thought.
@@ -4977,6 +5126,8 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
         if (liveBytes == 0)
         {
             // nothing to copy and no live references to it to update.
+            // DEVLOG
+            Interlocked::Increment(&m_incrDev.m_emptyAtRelocation);
             FreeLogicallyEmptyRegion(relocationSource, /* hasMarks */ false);
             return;
         }
@@ -5120,6 +5271,8 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
             range.m_region = relocationTarget;
             range.m_start = dstOrig;
             range.m_end = dst;
+            // DEVLOG
+            Interlocked::ExchangeAdd64(&m_incrDev.m_copiedBytes, (int64_t)(dst - dstOrig));
         }
 
         if (relocationIsPromotion)
@@ -5499,6 +5652,8 @@ void SatoriRecycler::Update()
     // if we ended up not moving anything, this is no longer a relocating GC.
     m_isRelocating = m_relocatedRegions->Count() > 0 ||
         m_relocatedToHigherGenRegions.Count() > 0;
+    // DEVLOG
+    m_incrDev.m_relocatedRegions = m_relocatedRegions->Count() + m_relocatedToHigherGenRegions.Count();
 
     m_CurrentGcInfo->m_compaction = m_isRelocating;
 

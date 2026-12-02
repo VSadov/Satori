@@ -510,6 +510,29 @@ private:
     static const int INCR_MAX_SUMMARY_SHARDS = 64;
     static const int INCR_SHARD_TARGETS = 64;
 
+    // DEVLOG: where the free space of the summarized regions is, by the first reason a region is not a source
+    // (in the order IncrEvaluateRegion checks them). See IncrDevClassify.
+    enum IncrDevClass
+    {
+        INCR_DEV_LARGE,
+        INCR_DEV_DEMOTED,
+        INCR_DEV_ATTACHED,
+        INCR_DEV_PINNED_NOW,
+        INCR_DEV_FRESH,
+        INCR_DEV_NO_OBJECTS,
+        INCR_DEV_OVER_HALF,
+        INCR_DEV_SELF_FIT,
+        INCR_DEV_PINNED,
+        INCR_DEV_SOURCE,
+        INCR_DEV_CLASSES
+    };
+
+    struct IncrDevCensus
+    {
+        volatile int64_t m_count[INCR_DEV_CLASSES];
+        volatile int64_t m_free[INCR_DEV_CLASSES];
+    };
+
     struct DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) IncrSummaryShard
     {
         // a spin lock - the critical section is a few moves in a small heap
@@ -523,6 +546,8 @@ private:
         int m_targetCounts[INCR_TARGET_BUCKETS];
         SatoriIncrEntry m_sources[INCR_MAX_REGIONS];
         SatoriRegion* m_targets[INCR_TARGET_BUCKETS][INCR_SHARD_TARGETS];
+        // DEVLOG
+        IncrDevCensus m_devCensus;
     };
 
     // one shard per processor (up to INCR_MAX_SUMMARY_SHARDS), or null until low latency mode is first seen
@@ -538,6 +563,8 @@ private:
         // what the eligible regions would free, as in IncrSummaryShard
         size_t m_eligibleGain;
         SatoriIncrEntry m_sources[INCR_MAX_REGIONS];
+        // DEVLOG
+        IncrDevCensus m_devCensus;
     };
 
     IncrSourceShard* m_incrGen1Summary;
@@ -585,6 +612,91 @@ private:
     };
 
     IncrCandidates* m_incrCandidates;
+
+    // DEVLOG-BEGIN: what selection, planning and relocation did in the current GC. Logged when SATORI_LOG_DIR is set.
+    struct IncrDevStats
+    {
+        // selection
+        bool m_selected;
+        int m_summarySources;
+        int m_summaryGen1Sources;
+        int m_mergedSources;
+        size_t m_eligibleGain;
+        size_t m_gen2Space;
+        size_t m_toleratedBacklog;
+        size_t m_neededGain;
+        double m_budgetUs;
+        double m_fixedUs;
+        double m_usPerUnit;
+        double m_refsPerObj;
+        size_t m_unitsBudget;
+        int m_selectedSources;
+        int m_selectedGen1Sources;
+        size_t m_selectedGain;
+        size_t m_selectedUnits;
+        int m_skippedForBudget;
+        // 0 - nothing needed, 1 - need met, 2 - ran out of candidates, 3 - no room for anything in the budget
+        int m_stopReason;
+        bool m_probe;
+        int m_targetsFound;
+        int m_targetsSelected;
+        // planning
+        int64_t m_recordedRefs;
+        size_t m_maxRecordedRefs;
+        int m_abandonReason;
+        int m_unmovable;
+        int m_droppedForBudget;
+        int m_notInQueue;
+        int m_relocating;
+        size_t m_plannedUnits;
+        size_t m_plannedGain;
+        double m_predictedUs;
+        // relocation
+        int m_emptyAtRelocation;
+        int64_t m_copiedBytes;
+        double m_measuredUs;
+        double m_rootsUs;
+        // regular relocation criteria, every GC
+        size_t m_estimatedReclaim;
+        size_t m_desiredReclaim;
+        size_t m_relocatableActual;
+        size_t m_relocatedRegions;
+        bool m_regularPlanned;
+        // the heap when the blocking stage starts, all sweeping done (what the previous GC left plus allocations since)
+        size_t m_preGen1Regions;
+        size_t m_preGen2Regions;
+        size_t m_preOccupancy[3];
+        size_t m_preInUse;
+        size_t m_preCommitted;
+        size_t m_condemnedRegions;
+        // the GC, filled when it is done
+        size_t m_tMs;
+        size_t m_gcIndex;
+        int m_generation;
+        bool m_lowLatency;
+        bool m_concurrent;
+        bool m_promoteAll;
+        bool m_forceCompact;
+        // 0 - no relocation, 1 - regular, 2 - incremental
+        int m_relocKind;
+        size_t m_pauseUs;
+        size_t m_postInUse;
+        size_t m_postCommitted;
+        // the census of the summary when selection started (Gen2, then Gen1), when there is a summary
+        bool m_hasCensus;
+        int64_t m_censusCount[2][INCR_DEV_CLASSES];
+        int64_t m_censusFree[2][INCR_DEV_CLASSES];
+    };
+
+    IncrDevStats m_incrDev;
+    static bool DevLogEnabled();
+    static int IncrDevClassify(SatoriRegion* region, bool gen1);
+    static void IncrDevCount(IncrDevCensus& census, SatoriRegion* region, int cls);
+    void IncrDevTakeCensus();
+    // fills in the GC part of the stats and returns a copy to log once EE is restarted
+    void DevCaptureGc(IncrDevStats& snapshot, size_t pauseUsecs);
+    static void DevWriteGc(const IncrDevStats& snapshot);
+    // DEVLOG-END
 
 private:
     size_t Gen1RegionCount();
