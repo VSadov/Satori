@@ -5110,9 +5110,10 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
             // These objects are the only thing in the target that needs its references updated.
             int index = Interlocked::Increment(&m_incrCopyRangeCount) - 1;
             _ASSERTE(index < INCR_MAX_REGIONS);
-            m_incrCopyRanges[index].m_region = relocationTarget;
-            m_incrCopyRanges[index].m_start = dstOrig;
-            m_incrCopyRanges[index].m_end = dst;
+            IncrCopyRange& range = m_incrCandidates->m_copyRanges[index];
+            range.m_region = relocationTarget;
+            range.m_start = dstOrig;
+            range.m_end = dst;
         }
 
         if (relocationIsPromotion)
