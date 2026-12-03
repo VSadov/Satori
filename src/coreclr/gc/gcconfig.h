@@ -178,6 +178,7 @@ public:
     BOOL_CONFIG  (IncrRelocSpanFit,          "gcIncrRelocSpanFit",        NULL,                                false,              "Experimental. Specifies whether an incremental relocation source goes to an existing free span that fits its occupancy as of the last sweep, without first finding what is alive in it") \
     INT_CONFIG   (IncrRelocMarkCounts,       "gcIncrRelocMarkCounts",     NULL,                                3,                  "Experimental. Marking counts what it marks in incremental relocation candidates (hex flags): 1 - count the objects and bytes, and price the candidates by these instead of by what the last sweep saw. 2 - with 1, price the counted objects and bytes at 4 times the units. Default 3") \
     INT_CONFIG   (ConcDhRounds,              "gcConcDhRounds",            NULL,                                -1,                 "Experimental. Specifies (hex) how many rounds of marking through dependent handles a concurrent GC may do before its blocking phase. A round marks the secondaries of marked primaries, and the next one starts once that is drained. 0 - none, -1 - default (4)") \
+    BOOL_CONFIG  (DeferHandleFrees,          "gcDeferHandleFrees",        NULL,                                true,               "Experimental. Specifies whether the handles of weak references that a blocking GC finalizes, when concurrent GCs are enabled, are freed after the pause instead of in it") \
 
 // This class is responsible for retreiving configuration information
 // for how the GC should operate.

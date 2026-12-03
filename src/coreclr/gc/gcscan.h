@@ -33,6 +33,8 @@ struct DhContext
 #ifdef FEATURE_SATORI_GC
 // Callback passed to GcDhConcurrentScan: the primary and the secondary of a dependent handle.
 typedef void dh_func(PTR_PTR_Object pPrimary, PTR_PTR_Object pSecondary, ScanContext* sc);
+// Callback passed to SetDeferHandleDestroy: returns true if it took the handle, to destroy it later.
+typedef bool defer_destroy_func(OBJECTHANDLE handle, uint32_t type);
 #endif
 
 class GCScan
@@ -87,6 +89,12 @@ class GCScan
 #ifdef FEATURE_SATORI_GC
     // Gives the primary and the secondary of each dependent handle in the partition of sc to fn, while the EE runs.
     static void GcDhConcurrentScan(dh_func* fn, int condemned, int max_gen, ScanContext* sc);
+
+    // While fn is set on this thread, the handles that the EE destroys by type are offered to fn first.
+    static void SetDeferHandleDestroy(defer_destroy_func* fn);
+
+    // Destroys a handle that fn took.
+    static void DestroyDeferredHandle(OBJECTHANDLE handle, uint32_t type);
 #endif
 
     // post-promotions callback

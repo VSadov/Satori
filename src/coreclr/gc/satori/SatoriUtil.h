@@ -845,6 +845,13 @@ public:
         return n < 0 ? 4 : (int)min(n, (int64_t)INT32_MAX);
     }
 
+    // DOTNET_gcDeferHandleFrees (experimental)
+    // The handles of weak references that a blocking GC finalizes are freed after the pause, when GCs can be concurrent.
+    static bool IsDeferHandleFrees()
+    {
+        return GCConfig::GetDeferHandleFrees();
+    }
+
     // DOTNET_gcParallel
     static int MaxWorkersCount()
     {

@@ -246,6 +246,8 @@ private:
 
     // store regions for concurrent sweep
     SatoriShardedRegionQueue* m_deferredSweepRegions;
+    // the handles that eager finalization left to destroy after the pause (see DeferHandleDestroy)
+    SatoriWorkList m_deferredHandleFrees;
 
     // regions that could be reused for Gen1
     SatoriShardedRegionQueue* m_reusableRegions;
@@ -385,6 +387,8 @@ private:
 
     size_t m_condemnedRegionsCount;
     size_t m_deferredSweepCount;
+    // the chunks in m_deferredHandleFrees, and those that threads are destroying now
+    size_t m_deferredHandleFreeCount;
     size_t m_gen1AddedSinceLastCollection;
     size_t m_gen2AddedSinceLastCollection;
     size_t m_gen1CountAtLastGen2;
@@ -718,7 +722,7 @@ private:
         MK_C_DH_PARTS,
         MK_C_DH_PROMOTED,
         // finalizable regions scanned, the tracked finalizables in them, the unreachable ones, and the ones of those
-        // finalized eagerly (weak references, their handle is freed right there)
+        // finalized eagerly (weak references, their handle is freed right there or after the pause, see MK_C_FIN_DEFERRED)
         MK_C_FIN_REGIONS,
         MK_C_FIN_ITEMS,
         MK_C_FIN_DEAD,
@@ -727,6 +731,10 @@ private:
         MK_C_CCDH_ROUNDS,
         MK_C_CCDH_PARTS,
         MK_C_CCDH_MARKED,
+        // the handles of the weak references finalized eagerly, which are freed after the pause
+        MK_C_FIN_DEFERRED,
+        // the handles that an earlier GC deferred and that this pause had to free
+        MK_C_FIN_PAUSE_FREES,
         MK_COUNTS
     };
 
@@ -1042,6 +1050,9 @@ private:
     void ScanFinalizableRegions(SatoriShardedRegionQueue* regions, MarkContext* markContext, SatoriShardedRegionQueue::Batch* pending, SatoriShardedRegionQueue::Batch* eph, SatoriShardedRegionQueue::Batch* ten);
     void ScanAllFinalizableRegionsWorker();
     void QueueCriticalFinalizablesWorker();
+    static bool DeferHandleDestroy(OBJECTHANDLE handle, uint32_t type);
+    void PushDeferredHandles(SatoriWorkChunk* chunk);
+    void FreeDeferredHandles(SatoriWorkChunk* chunk);
 
     void DependentHandlesScan();
     void DependentHandlesInitialScan();

@@ -97,6 +97,16 @@ void GCScan::GcDhConcurrentScan(dh_func* fn, int condemned, int max_gen, ScanCon
 {
     Ref_ScanDependentHandlesConcurrent(condemned, max_gen, sc, fn);
 }
+
+void GCScan::SetDeferHandleDestroy(defer_destroy_func* fn)
+{
+    Ref_SetDeferHandleDestroy(fn);
+}
+
+void GCScan::DestroyDeferredHandle(OBJECTHANDLE handle, uint32_t type)
+{
+    HndDestroyHandle(HndGetHandleTable(handle), type, handle);
+}
 #endif
 
 /*

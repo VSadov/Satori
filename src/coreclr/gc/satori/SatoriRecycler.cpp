@@ -355,7 +355,7 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
             "cc.scanned", "cc.marked", "cc.deferred", "cc.groups", "cc.cards", "cc.objs", "cc.cardMarked", "cc.allocating", "cc.cleanDeferred",
             "scanned", "marked", "markedMB", "young", "youngMB", "groups", "youngGroups", "cards", "objs", "cardMarked",
             "rounds", "newReachable", "dhParts", "dhPromoted", "finRegions", "finItems", "finDead", "finEager",
-            "ccdh.rounds", "ccdh.parts", "ccdh.marked"
+            "ccdh.rounds", "ccdh.parts", "ccdh.marked", "finDeferred", "finPauseFrees"
         };
 
         const MarkDevProfile& m = s.m_mark;
@@ -622,6 +622,8 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
 
     m_deferredSweepRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerDeferredSweep, 4);
     m_deferredSweepCount = 0;
+    new (&m_deferredHandleFrees) SatoriWorkList();
+    m_deferredHandleFreeCount = 0;
     m_gen1AddedSinceLastCollection = 0;
     m_gen2AddedSinceLastCollection = 0;
 
@@ -1604,7 +1606,7 @@ bool SatoriRecycler::HelpOnce(bool waitForGC)
         }
 
     }
-    else if (!m_deferredSweepRegions->IsEmpty())
+    else if (!m_deferredSweepRegions->IsEmpty() || !m_deferredHandleFrees.IsEmpty())
     {
         int64_t timeStamp = SatoriUtil::GetTimeStamp();
         int64_t deadline = timeStamp + HelpQuantumTimeStampTicks();
@@ -2319,6 +2321,7 @@ void SatoriRecycler::BlockingCollectImpl()
     }
 
     _ASSERTE(m_deferredSweepRegions->IsEmpty());
+    _ASSERTE(m_deferredHandleFrees.IsEmpty() && m_deferredHandleFreeCount == 0);
 
     // now we know survivorship after the last GC
     // and we can figure what we want to do in this GC and when we will do the next one
@@ -2495,16 +2498,21 @@ void SatoriRecycler::BlockingCollectImpl()
     m_condemnedGeneration = 0;
     m_gcState = GC_STATE_NONE;
 
-    if (SatoriUtil::IsConcurrentEnabled() && !m_deferredSweepRegions->IsEmpty())
+    bool deferredSweep = SatoriUtil::IsConcurrentEnabled() && !m_deferredSweepRegions->IsEmpty();
+    if (deferredSweep)
     {
         m_deferredSweepCount = m_deferredSweepRegions->Count();
-        m_activeWorkerFn = &SatoriRecycler::DrainDeferredSweepQueueWorkerFn;
-        MaybeAskForHelp();
     }
     else
     {
         // no deferred sweep, can update occupancy earlier (this is optional)
         UpdateGenerationOccupancies();
+    }
+
+    if (deferredSweep || !m_deferredHandleFrees.IsEmpty())
+    {
+        m_activeWorkerFn = &SatoriRecycler::DrainDeferredSweepQueueWorkerFn;
+        MaybeAskForHelp();
     }
 
     // The handshake with the trimmer relies on no GC starting between m_gcState = GC_STATE_NONE above and this call: a GC that started
@@ -5145,11 +5153,30 @@ void SatoriRecycler::ScanFinalizables()
     }
 }
 
+// A thread that scans finalizables collects here the handles that eager finalization destroys. (see DeferHandleDestroy)
+struct DeferredHandles
+{
+    SatoriRecycler* recycler;
+    SatoriWorkChunk* chunk;
+    int64_t count;
+};
+
+static thread_local DeferredHandles t_deferredHandles;
+
 void SatoriRecycler::ScanAllFinalizableRegionsWorker()
 {
     // DEVLOG
     int64_t devStart = DevMarkTicks();
     MarkContext c = MarkContext(this);
+
+    // Eager finalization of a weak reference destroys its handle, which takes the lock of the handle table often enough
+    // to be a large part of the pause. Leave that for after the pause, except when the sweeping is not left either. (see UpdateRegions)
+    bool deferHandles = SatoriUtil::IsConcurrentEnabled() && SatoriUtil::IsDeferHandleFrees() && !m_forceCompact && !m_forceBlocking;
+    if (deferHandles)
+    {
+        t_deferredHandles.recycler = this;
+        GCScan::SetDeferHandleDestroy(&SatoriRecycler::DeferHandleDestroy);
+    }
 
     // every scanned region gets rerouted, so stage the pushes and splice once per destination
     SatoriShardedRegionQueue::Batch pending(m_finalizationPendingRegions);
@@ -5168,6 +5195,19 @@ void SatoriRecycler::ScanAllFinalizableRegionsWorker()
     m_ephemeralRegions->Append(&eph);
     m_tenuredRegions->Append(&ten);
 
+    if (deferHandles)
+    {
+        GCScan::SetDeferHandleDestroy(nullptr);
+        if (t_deferredHandles.chunk != nullptr)
+        {
+            PushDeferredHandles(t_deferredHandles.chunk);
+        }
+
+        // DEVLOG
+        DevMarkAdd(MK_C_FIN_DEFERRED, t_deferredHandles.count);
+        t_deferredHandles = {};
+    }
+
     if (c.m_WorkChunk != nullptr)
     {
         m_workList->Push(c.m_WorkChunk);
@@ -5175,6 +5215,62 @@ void SatoriRecycler::ScanAllFinalizableRegionsWorker()
 
     // DEVLOG
     DevMarkWork(MK_W_FIN, devStart);
+}
+
+// Takes a handle that eager finalization destroys, to destroy it after the pause. (see ScanAllFinalizableRegionsWorker)
+// Until then, the rest of this GC treats it as any other handle: the long weak scan clears a dead target and
+// relocation updates a live one. The target of a strong handle is already marked, since strong handles are roots.
+// The next GC destroys what is left before it scans any handles. (see DrainDeferredSweepQueueConcurrent)
+bool SatoriRecycler::DeferHandleDestroy(OBJECTHANDLE handle, uint32_t type)
+{
+    // the type goes into the low bits of the handle, which is pointer aligned
+    if (type > 3)
+    {
+        return false;
+    }
+
+    DeferredHandles& d = t_deferredHandles;
+    SatoriWorkChunk* chunk = d.chunk;
+    if (chunk == nullptr || !chunk->HasSpace())
+    {
+        SatoriWorkChunk* fresh = d.recycler->m_heap->Allocator()->TryGetWorkChunk();
+        if (fresh == nullptr)
+        {
+            // nowhere to keep the handle, destroy it now
+            return false;
+        }
+
+        if (chunk != nullptr)
+        {
+            d.recycler->PushDeferredHandles(chunk);
+        }
+
+        d.chunk = chunk = fresh;
+    }
+
+    chunk->Push((SatoriObject*)((size_t)handle | type));
+    d.count++;
+    return true;
+}
+
+void SatoriRecycler::PushDeferredHandles(SatoriWorkChunk* chunk)
+{
+    // counted before it is pushed, so that the count is never behind the list
+    Interlocked::Increment(&m_deferredHandleFreeCount);
+    m_deferredHandleFrees.Push(chunk);
+}
+
+void SatoriRecycler::FreeDeferredHandles(SatoriWorkChunk* chunk)
+{
+    for (size_t i = 0; i < chunk->Count(); i++)
+    {
+        size_t item = (size_t)chunk->Item(i);
+        GCScan::DestroyDeferredHandle((OBJECTHANDLE)(item & ~(size_t)3), (uint32_t)(item & 3));
+    }
+
+    chunk->Clear();
+    m_heap->Allocator()->ReturnWorkChunk(chunk);
+    Interlocked::Decrement(&m_deferredHandleFreeCount);
 }
 
 void SatoriRecycler::ScanFinalizableRegions(SatoriShardedRegionQueue* queue, MarkContext* markContext, SatoriShardedRegionQueue::Batch* pending, SatoriShardedRegionQueue::Batch* eph, SatoriShardedRegionQueue::Batch* ten)
@@ -7014,6 +7110,22 @@ void SatoriRecycler::DrainDeferredSweepQueue()
         } while ((curDeferredRegion = m_deferredSweepRegions->TryPopDrainOnly()));
     }
 
+    // the handles that the last GC left must be gone before this one scans handles
+    SatoriWorkChunk* handles = m_deferredHandleFrees.TryPop();
+    if (handles)
+    {
+        MaybeAskForHelp();
+        int64_t freed = 0;
+        do
+        {
+            freed += handles->Count();
+            FreeDeferredHandles(handles);
+        } while ((handles = m_deferredHandleFrees.TryPop()));
+
+        // DEVLOG
+        DevMarkAdd(MK_C_FIN_PAUSE_FREES, freed);
+    }
+
     if (SatoriUtil::IsConservativeMode())
     {
         m_trimmer.WaitForStop();
@@ -7100,6 +7212,10 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
     // If there are workers and we are in a low latency mode, do not participate.
     if (isWorkerGCThread || m_activeWorkers <= 0 || !m_isLowLatencyMode)
     {
+        // ignore deadline on worker threads, we can't do anything else anyways.
+        bool hasDeadline = !isWorkerGCThread && deadline;
+        bool pastDeadline = false;
+
         SatoriRegion* curRegion = m_deferredSweepRegions->TryPop();
         if (curRegion)
         {
@@ -7109,23 +7225,38 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
                 SweepAndReturnRegion(curRegion);
                 Interlocked::Decrement(&m_deferredSweepCount);
 
-                // ignore deadline on worker threads, we can't do anything else anyways.
-                if (!isWorkerGCThread && deadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
+                if (hasDeadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
                 {
+                    pastDeadline = true;
                     break;
                 }
             } while ((curRegion = m_deferredSweepRegions->TryPop()));
         }
+
+        // the handles that the last GC left, see DeferHandleDestroy
+        SatoriWorkChunk* handles;
+        if (!pastDeadline && (handles = m_deferredHandleFrees.TryPop()))
+        {
+            MaybeAskForHelp();
+            do
+            {
+                FreeDeferredHandles(handles);
+                if (hasDeadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
+                {
+                    break;
+                }
+            } while ((handles = m_deferredHandleFrees.TryPop()));
+        }
     }
 
-    // no work that we can claim, but we must wait for sweeping to finish and
+    // no work that we can claim, but we must wait for sweeping and freeing of handles to finish and
     // in conservative mode we can't start marking while trimming may change regions,
     // let other threads do their things.
     // The count is read with an acquire, as the state of the trimmer is (see SatoriTrimmer::IsActive): the sweep frees regions into
     // the free granules, and a thread that sees it done may go on to scan stacks, which in the conservative mode looks up the region map.
     // The thread must see every free that the sweep did, so that it cannot find a region that is gone. (see SatoriAllocator::FreeToBitmap)
     int cycles = 0;
-    while (VolatileLoad(&m_deferredSweepCount) ||
+    while (VolatileLoad(&m_deferredSweepCount) || VolatileLoad(&m_deferredHandleFreeCount) ||
         (SatoriUtil::IsConservativeMode() && m_trimmer.IsActive()))
     {
         // user threads should not wait, just say we have more work
@@ -7141,7 +7272,7 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
         }
     }
 
-    _ASSERTE(m_deferredSweepCount == 0 &&
+    _ASSERTE(m_deferredSweepCount == 0 && m_deferredHandleFreeCount == 0 &&
         (!SatoriUtil::IsConservativeMode() || !m_trimmer.IsActive()));
 
     return false;
@@ -7160,6 +7291,16 @@ void SatoriRecycler::DrainDeferredSweepQueueWorkerFn()
             SweepAndReturnRegion(curRegion);
             Interlocked::Decrement(&m_deferredSweepCount);
         } while (m_activeWorkerFn && (curRegion = m_deferredSweepRegions->TryPop()));
+    }
+
+    SatoriWorkChunk* handles;
+    if (m_activeWorkerFn && (handles = m_deferredHandleFrees.TryPop()))
+    {
+        MaybeAskForHelp();
+        do
+        {
+            FreeDeferredHandles(handles);
+        } while (m_activeWorkerFn && (handles = m_deferredHandleFrees.TryPop()));
     }
 }
 
