@@ -323,6 +323,11 @@ private:
 
     static const int SWEEP_PREFETCH_LINES = 8;
 
+    // unreachable finalizables wait this many to a FIFO while their memory is prefetched (see PendFinalizables)
+    static const int FINALIZABLE_PREFETCH_QUEUE = 16;
+    // the mark bits of tracked finalizables are prefetched this many trackers ahead of checking
+    static const int FINALIZABLE_MARK_PREFETCH_DISTANCE = 16;
+
     void SweepPrefetchNext(SweepPrefetcher& prefetcher);
 
     // The first actually useful index is offsetof(m_firstObject) / sizeof(size_t) / 8,
