@@ -30,6 +30,11 @@ struct DhContext
     ScanContext    *m_pScanContext;             // The GC's scan context for this phase
 };
 
+#ifdef FEATURE_SATORI_GC
+// Callback passed to GcDhConcurrentScan: the primary and the secondary of a dependent handle.
+typedef void dh_func(PTR_PTR_Object pPrimary, PTR_PTR_Object pSecondary, ScanContext* sc);
+#endif
+
 class GCScan
 {
   public:
@@ -78,6 +83,11 @@ class GCScan
     // Rescan the handles for additional primaries that have been promoted since the last scan. Return true if
     // any objects were promoted as a result.
     static bool GcDhReScan(ScanContext* sc);
+
+#ifdef FEATURE_SATORI_GC
+    // Gives the primary and the secondary of each dependent handle in the partition of sc to fn, while the EE runs.
+    static void GcDhConcurrentScan(dh_func* fn, int condemned, int max_gen, ScanContext* sc);
+#endif
 
     // post-promotions callback
     static void GcPromotionsGranted (int condemned, int max_gen,

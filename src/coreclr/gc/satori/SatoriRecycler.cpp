@@ -347,14 +347,15 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
     // the marking profile, every GC. Events are from the start of the GC, -1 when they did not happen, stages are their lengths,
     // works are busy time summed over threads. (microseconds)
     {
-        static const char* events[MK_EVENTS] = { "barrier", "prep", "prepSusp", "prepEnd", "clean", "cleanDone", "block", "susp", "suspended" };
+        static const char* events[MK_EVENTS] = { "barrier", "prep", "prepSusp", "prepEnd", "clean", "cleanDone", "block", "susp", "suspended", "dh" };
         static const char* stages[MK_STAGES] = { "", "strong", "dh", "after", "sweak", "fin", "newr", "lweak" };
-        static const char* works[MK_WORKS] = { "strong", "own", "hnd", "roots", "drain", "clean", "hasDirty", "dh", "sweakScan", "finScan", "cfScan" };
+        static const char* works[MK_WORKS] = { "strong", "own", "hnd", "roots", "drain", "clean", "hasDirty", "dh", "sweakScan", "finScan", "cfScan", "ccdh" };
         static const char* counts[MK_COUNTS] =
         {
             "cc.scanned", "cc.marked", "cc.deferred", "cc.groups", "cc.cards", "cc.objs", "cc.cardMarked", "cc.allocating", "cc.cleanDeferred",
             "scanned", "marked", "markedMB", "young", "youngMB", "groups", "youngGroups", "cards", "objs", "cardMarked",
-            "rounds", "newReachable", "dhParts", "dhPromoted", "finRegions", "finItems", "finDead", "finEager"
+            "rounds", "newReachable", "dhParts", "dhPromoted", "finRegions", "finItems", "finDead", "finEager",
+            "ccdh.rounds", "ccdh.parts", "ccdh.marked"
         };
 
         const MarkDevProfile& m = s.m_mark;
@@ -696,6 +697,11 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_concurrentCardsDone = true;
     m_concurrentCleaningState = CC_CLEAN_STATE_NOT_READY;
     m_concurrentHandlesDone = true;
+    m_ccDhState = CC_DH_STATE_DONE;
+    m_ccDhNext = 0;
+    m_ccDhFinished = 0;
+    m_ccDhRound = 0;
+    m_ccDhMarked = 0;
     m_ccStackMarkState = CC_MARK_STATE_NONE;
     m_ccStackMarkingThreadsNum = 0;
     m_reusableFilterThreadsNum = 0;
@@ -1419,12 +1425,16 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         {
             return true;
         }
-        else
+
+        // the cleaning has marked what it could, which makes more primaries reachable
+        if (MarkDependentHandlesConcurrent(deadline))
         {
-            m_concurrentCleaningState = CC_CLEAN_STATE_DONE;
-            // DEVLOG
-            DevMarkEvent(MK_EV_CLEAN_DONE);
+            return true;
         }
+
+        m_concurrentCleaningState = CC_CLEAN_STATE_DONE;
+        // DEVLOG
+        DevMarkEvent(MK_EV_CLEAN_DONE);
     }
 
     // if queues are empty we see no more work.
@@ -1502,6 +1512,12 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             Interlocked::CompareExchange(&m_concurrentCleaningState, CC_CLEAN_STATE_SETTING_UP, CC_CLEAN_STATE_WAIT_FOR_HELPERS) == CC_CLEAN_STATE_WAIT_FOR_HELPERS)
         {
             IncrementCardScanTicket();
+            // the dependent handle rounds follow the cleaning. Nothing is claimed until the first round starts.
+            m_ccDhRound = 0;
+            m_ccDhFinished = 0;
+            m_ccDhMarked = 0;
+            m_ccDhNext = SatoriHandlePartitioner::PartitionCount();
+            m_ccDhState = SatoriUtil::ConcDhRounds() > 0 ? CC_DH_STATE_IDLE : CC_DH_STATE_DONE;
             // Publish the ticket before a helper can start cleaning.
             VolatileStore((int*)&m_concurrentCleaningState, (int)CC_CLEAN_STATE_CLEANING);
             // DEVLOG
@@ -1637,6 +1653,7 @@ public:
         m_recycler = recycler;
         m_condemnedGeneration = recycler->m_condemnedGeneration;
         m_heap = recycler->m_heap;
+        m_marked = 0;
     }
 
     void PushToMarkQueues(SatoriObject* o)
@@ -1654,6 +1671,8 @@ private:
     SatoriWorkChunk* m_WorkChunk;
     SatoriHeap* m_heap;
     SatoriRecycler* m_recycler;
+    // the secondaries that MarkDhSecondaryConcurrent marked
+    size_t m_marked;
 };
 
 void SatoriRecycler::BlockingMarkForConcurrentImpl()
@@ -4833,6 +4852,182 @@ bool SatoriRecycler::MarkHandles(int64_t deadline)
     }
 
     return revisit;
+}
+
+// Marks the secondaries of dependent handles whose primaries are marked, while the EE runs. Otherwise only the blocking
+// phase does that, and the secondaries can hold large graphs that nothing else references. (a ConditionalWeakTable keeps
+// its values like that)
+// A secondary can make more primaries reachable, so the handles are scanned in rounds while a round finds something to mark,
+// up to gcConcDhRounds. A round starts once what is marked so far is drained, and ends when all its partitions are scanned.
+// The blocking phase scans dependent handles as before. This only leaves less for it to mark.
+// Returns true if there is more work.
+bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
+{
+    int state = VolatileLoad(&m_ccDhState);
+    if (state == CC_DH_STATE_DONE)
+    {
+        return false;
+    }
+
+    if (state == CC_DH_STATE_IDLE)
+    {
+        // what is marked so far makes the primaries reachable, so that is drained first
+        if (DrainMarkQueuesConcurrent(nullptr, deadline) || !m_workList->IsEmpty())
+        {
+            return true;
+        }
+
+        if (Interlocked::CompareExchange(&m_ccDhState, CC_DH_STATE_SCANNING, CC_DH_STATE_IDLE) != CC_DH_STATE_IDLE)
+        {
+            return true;
+        }
+
+        // DEVLOG
+        DevMarkEvent(MK_EV_DH);
+        DevMarkAdd(MK_C_CCDH_ROUNDS, 1);
+
+        m_ccDhRound++;
+        m_ccDhFinished = 0;
+        m_ccDhMarked = 0;
+        // publishes the above to the threads that claim partitions
+        VolatileStore((int*)&m_ccDhNext, 0);
+    }
+
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
+    int64_t devParts = 0;
+
+    int count = SatoriHandlePartitioner::PartitionCount();
+    ScanContext sc;
+    sc.promotion = TRUE;
+    sc.concurrent = true;
+    MarkContext c = MarkContext(this);
+    sc._unused1 = &c;
+
+    bool askedForHelp = false;
+    while (true)
+    {
+        // a stale thread may claim a partition of a later round here, which is fine, the claim is all that is needed to scan it
+        int p = VolatileLoad(&m_ccDhNext);
+        if (p >= count)
+        {
+            break;
+        }
+
+        if (Interlocked::CompareExchange(&m_ccDhNext, p + 1, p) != p)
+        {
+            continue;
+        }
+
+        // there is work for us, so maybe there is more
+        MaybeAskForHelpOnce(askedForHelp);
+
+        size_t marked = c.m_marked;
+        sc.thread_number = p;
+        GCScan::GcDhConcurrentScan(MarkDhSecondaryConcurrent, m_condemnedGeneration, 2, &sc);
+        // DEVLOG
+        devParts++;
+
+        // what the partition marked is published before the round can end, so that the next round waits for it to be drained
+        if (c.m_WorkChunk != nullptr)
+        {
+            m_workList->Push(c.m_WorkChunk);
+            c.m_WorkChunk = nullptr;
+        }
+
+        if (c.m_marked != marked)
+        {
+            Interlocked::ExchangeAdd64(&m_ccDhMarked, (int64_t)(c.m_marked - marked));
+        }
+
+        if (Interlocked::Increment(&m_ccDhFinished) == count)
+        {
+            // the last partition of the round. Another round, if this one marked something.
+            bool another = m_ccDhMarked != 0 && m_ccDhRound < SatoriUtil::ConcDhRounds();
+            VolatileStore((int*)&m_ccDhState, (int)(another ? CC_DH_STATE_IDLE : CC_DH_STATE_DONE));
+        }
+
+        if (deadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
+        {
+            break;
+        }
+    }
+
+    // DEVLOG
+    if (devStart != 0)
+    {
+        DevMarkWork(MK_W_CCDH, devStart);
+        DevMarkAdd(MK_C_CCDH_PARTS, devParts);
+        DevMarkAdd(MK_C_CCDH_MARKED, (int64_t)c.m_marked);
+    }
+
+    // help with what the round has marked, while it is still going on elsewhere
+    DrainMarkQueuesConcurrent(nullptr, deadline);
+    return true;
+}
+
+// Marks the secondary of a dependent handle if its primary is marked. (see MarkDependentHandlesConcurrent)
+// The handle may be freed or reused while we look at it. Then we may mark something that is not reachable, which is just
+// floating garbage, since every value that a handle had since the last GC is a valid object until this GC is done.
+/* static */
+void SatoriRecycler::MarkDhSecondaryConcurrent(PTR_PTR_Object ppPrimary, PTR_PTR_Object ppSecondary, ScanContext* sc)
+{
+    size_t primary = (size_t)VolatileLoadWithoutBarrier(ppPrimary);
+    if (primary == 0)
+    {
+        return;
+    }
+
+#ifdef DEBUG_DestroyedHandleValue
+    // we can race with destroy handle during concurrent scan
+    if (primary == (size_t)DEBUG_DestroyedHandleValue)
+        return;
+#endif //DEBUG_DestroyedHandleValue
+
+    MarkContext* markContext = (MarkContext*)sc->_unused1;
+    SatoriObject* o = (SatoriObject*)primary;
+    if (!o->IsExternal())
+    {
+        SatoriRegion* region = o->ContainingRegion();
+        // can't see marks in regions which are tracking escapes, bitmap is in use. The blocking scan will look again.
+        if (region->MaybeEscapeTrackingAcquire())
+        {
+            return;
+        }
+
+        if (region->Generation() <= markContext->m_condemnedGeneration && !o->IsMarkedAtomic())
+        {
+            return;
+        }
+    }
+
+    // a freed handle has its secondary cleared after the primary, to 0
+    size_t secondary = (size_t)VolatileLoadWithoutBarrier(ppSecondary);
+    if (secondary == 0)
+    {
+        return;
+    }
+
+    o = (SatoriObject*)secondary;
+    if (o->IsExternal())
+    {
+        return;
+    }
+
+    SatoriRegion* region = o->ContainingRegion();
+    // can't mark in regions which are tracking escapes, bitmap is in use
+    if (region->MaybeEscapeTrackingAcquire())
+    {
+        return;
+    }
+
+    if (region->Generation() <= markContext->m_condemnedGeneration &&
+        !o->IsMarkedAtomic() &&
+        o->TrySetMarkedAtomic())
+    {
+        markContext->PushToMarkQueues(o);
+        markContext->m_marked++;
+    }
 }
 
 #ifdef FEATURE_JAVAMARSHAL

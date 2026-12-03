@@ -282,6 +282,11 @@ private:
     static const int CC_CLEAN_STATE_CLEANING = 3;
     static const int CC_CLEAN_STATE_DONE = 4;
 
+    // the rounds of marking through dependent handles, which follow the concurrent cleaning
+    static const int CC_DH_STATE_IDLE = 0;
+    static const int CC_DH_STATE_SCANNING = 1;
+    static const int CC_DH_STATE_DONE = 2;
+
     volatile int m_ccStackMarkState;
     volatile int m_ccStackMarkingThreadsNum;
 
@@ -327,6 +332,15 @@ private:
     bool m_concurrentCardsDone;
     bool m_concurrentHandlesDone;
     volatile int m_concurrentCleaningState;
+
+    // the rounds of marking through dependent handles (see MarkDependentHandlesConcurrent)
+    volatile int m_ccDhState;
+    // the next partition to scan in the current round, and the partitions scanned in it
+    volatile int m_ccDhNext;
+    volatile int m_ccDhFinished;
+    int m_ccDhRound;
+    // the secondaries that the current round marked
+    volatile int64_t m_ccDhMarked;
 
     bool m_isRelocating;
     // the current GC accepted a compaction request, see TryStartGC
@@ -629,6 +643,8 @@ private:
         MK_EV_BLOCK,
         MK_EV_SUSPEND,
         MK_EV_SUSPENDED,
+        // the first round of concurrent marking through dependent handles starts (after the cleaning pass)
+        MK_EV_DH,
         MK_EVENTS
     };
 
@@ -663,6 +679,8 @@ private:
         MK_W_SWEAK,
         MK_W_FIN,
         MK_W_CF,
+        // the concurrent dependent handle scans
+        MK_W_CCDH,
         MK_WORKS
     };
 
@@ -705,6 +723,10 @@ private:
         MK_C_FIN_ITEMS,
         MK_C_FIN_DEAD,
         MK_C_FIN_EAGER,
+        // concurrent marking through dependent handles: rounds, partitions scanned and secondaries marked (all rounds)
+        MK_C_CCDH_ROUNDS,
+        MK_C_CCDH_PARTS,
+        MK_C_CCDH_MARKED,
         MK_COUNTS
     };
 
@@ -1009,6 +1031,8 @@ private:
     template <bool recording>
     void CleanCardsCore();
     bool MarkHandles(int64_t deadline = 0);
+    bool MarkDependentHandlesConcurrent(int64_t deadline);
+    static void MarkDhSecondaryConcurrent(PTR_PTR_Object ppPrimary, PTR_PTR_Object ppSecondary, ScanContext* sc);
     void ShortWeakPtrScan();
     void ShortWeakPtrScanWorker();
     void LongWeakPtrScan();

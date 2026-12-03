@@ -837,6 +837,14 @@ public:
         return (GCConfig::GetIncrRelocMarkCounts() & 3) == 3;
     }
 
+    // DOTNET_gcConcDhRounds (experimental)
+    // How many rounds of marking through dependent handles a concurrent GC may do before its blocking phase.
+    static int ConcDhRounds()
+    {
+        int64_t n = GCConfig::GetConcDhRounds();
+        return n < 0 ? 4 : (int)min(n, (int64_t)INT32_MAX);
+    }
+
     // DOTNET_gcParallel
     static int MaxWorkersCount()
     {

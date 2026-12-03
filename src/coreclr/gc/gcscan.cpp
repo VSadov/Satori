@@ -92,6 +92,13 @@ bool GCScan::GcDhReScan(ScanContext* sc)
     return Ref_ScanDependentHandlesForPromotion(pDhContext);
 }
 
+#ifdef FEATURE_SATORI_GC
+void GCScan::GcDhConcurrentScan(dh_func* fn, int condemned, int max_gen, ScanContext* sc)
+{
+    Ref_ScanDependentHandlesConcurrent(condemned, max_gen, sc, fn);
+}
+#endif
+
 /*
  * Scan for dead weak pointers
  */
