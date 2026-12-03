@@ -347,7 +347,7 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
     // the marking profile, every GC. Events are from the start of the GC, -1 when they did not happen, stages are their lengths,
     // works are busy time summed over threads. (microseconds)
     {
-        static const char* events[MK_EVENTS] = { "barrier", "prep", "prepSusp", "prepEnd", "clean", "cleanDone", "block", "susp", "suspended", "dh" };
+        static const char* events[MK_EVENTS] = { "barrier", "prep", "prepSusp", "prepEnd", "clean", "cleanDone", "block", "susp", "suspended", "dh", "reclean" };
         static const char* stages[MK_STAGES] = { "", "strong", "dh", "after", "sweak", "fin", "newr", "lweak" };
         static const char* works[MK_WORKS] = { "strong", "own", "hnd", "roots", "drain", "clean", "hasDirty", "dh", "sweakScan", "finScan", "cfScan", "ccdh" };
         static const char* counts[MK_COUNTS] =
@@ -355,7 +355,8 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
             "cc.scanned", "cc.marked", "cc.deferred", "cc.groups", "cc.cards", "cc.objs", "cc.cardMarked", "cc.allocating", "cc.cleanDeferred",
             "scanned", "marked", "markedMB", "young", "youngMB", "groups", "youngGroups", "cards", "objs", "cardMarked",
             "rounds", "newReachable", "dhParts", "dhPromoted", "finRegions", "finItems", "finDead", "finEager",
-            "ccdh.rounds", "ccdh.parts", "ccdh.marked", "finDeferred", "finPauseFrees"
+            "ccdh.rounds", "ccdh.parts", "ccdh.marked", "finDeferred", "finPauseFrees",
+            "rc.groups", "rc.cards", "rc.objs", "rc.cardMarked"
         };
 
         const MarkDevProfile& m = s.m_mark;
@@ -698,6 +699,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_cardScanTicket = 0;
     m_concurrentCardsDone = true;
     m_concurrentCleaningState = CC_CLEAN_STATE_NOT_READY;
+    m_ccCleanPasses = 0;
     m_concurrentHandlesDone = true;
     m_ccDhState = CC_DH_STATE_DONE;
     m_ccDhNext = 0;
@@ -1229,6 +1231,7 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
             IncrementRootScanTicket();
             m_concurrentCardsDone = (generation == 2);
             m_concurrentCleaningState = CC_CLEAN_STATE_NOT_READY;
+            m_ccCleanPasses = 0;
             m_concurrentHandlesDone = false;
             SatoriHandlePartitioner::StartNextScan();
             m_activeWorkerFn = &SatoriRecycler::ConcurrentWorkerFn;
@@ -1434,6 +1437,15 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
             return true;
         }
 
+        // Another pass cleans what the app dirtied during this one and the dependent handle rounds, so that
+        // the blocking stage has less to clean. Like the first pass, it needs the helpers out to switch the ticket.
+        // The pass count cannot change while we are counted as a helper. Late threads fail the exchange harmlessly.
+        if (m_ccCleanPasses < SatoriUtil::ConcCleanPasses())
+        {
+            Interlocked::CompareExchange(&m_concurrentCleaningState, CC_CLEAN_STATE_WAIT_FOR_HELPERS, CC_CLEAN_STATE_CLEANING);
+            return true;
+        }
+
         m_concurrentCleaningState = CC_CLEAN_STATE_DONE;
         // DEVLOG
         DevMarkEvent(MK_EV_CLEAN_DONE);
@@ -1514,16 +1526,25 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             Interlocked::CompareExchange(&m_concurrentCleaningState, CC_CLEAN_STATE_SETTING_UP, CC_CLEAN_STATE_WAIT_FOR_HELPERS) == CC_CLEAN_STATE_WAIT_FOR_HELPERS)
         {
             IncrementCardScanTicket();
-            // the dependent handle rounds follow the cleaning. Nothing is claimed until the first round starts.
-            m_ccDhRound = 0;
-            m_ccDhFinished = 0;
-            m_ccDhMarked = 0;
-            m_ccDhNext = SatoriHandlePartitioner::PartitionCount();
-            m_ccDhState = SatoriUtil::ConcDhRounds() > 0 ? CC_DH_STATE_IDLE : CC_DH_STATE_DONE;
-            // Publish the ticket before a helper can start cleaning.
+            int pass = ++m_ccCleanPasses;
+            if (pass == 1)
+            {
+                // the dependent handle rounds follow the first pass. Nothing is claimed until the first round starts.
+                m_ccDhRound = 0;
+                m_ccDhFinished = 0;
+                m_ccDhMarked = 0;
+                m_ccDhNext = SatoriHandlePartitioner::PartitionCount();
+                m_ccDhState = SatoriUtil::ConcDhRounds() > 0 ? CC_DH_STATE_IDLE : CC_DH_STATE_DONE;
+            }
+            else
+            {
+                m_ccDhState = CC_DH_STATE_DONE;
+            }
+
+            // DEVLOG: before the store, a delay after it would stamp the pass late
+            DevMarkEvent(pass == 1 ? MK_EV_CLEAN : MK_EV_RECLEAN);
+            // Publish the ticket and the pass before a helper can start cleaning.
             VolatileStore((int*)&m_concurrentCleaningState, (int)CC_CLEAN_STATE_CLEANING);
-            // DEVLOG
-            DevMarkEvent(MK_EV_CLEAN);
         }
     }
 
@@ -3799,8 +3820,8 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
     bool revisit = false;
 
     // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
-    // Multiply by 2 to not intersect with concurrent card cleaner, which uses the same restart state.
-    int64_t gcId = m_gcCount[1] * 2;
+    // Multiply by 8 to not intersect with the passes of concurrent card cleaner, which use the same restart state.
+    int64_t gcId = m_gcCount[1] * 8;
     ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
     if (pRestart->gcId != gcId)
     {
@@ -4039,8 +4060,11 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
     size_t devGroups = 0, devCards = 0, devObjs = 0, devMarked = 0, devAllocating = 0, devDeferred = 0;
 
     // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
-    // Multiply by 2 and add 1 to not intersect with concurrent marking, which uses the same restart state.
-    int64_t gcId = m_gcCount[1] * 2 + 1;
+    // Multiply by 8 and add the pass (1 to 7) to not intersect with concurrent marking or with the previous pass,
+    // which use the same restart state. The pass does not change while we are counted as a helper.
+    const int pass = m_ccCleanPasses;
+    _ASSERTE(pass >= 1 && pass <= 7);
+    int64_t gcId = m_gcCount[1] * 8 + pass;
     ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
     if (pRestart->gcId != gcId)
     {
@@ -4306,10 +4330,11 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
 
     if (s_devState == 1)
     {
-        DevMarkAdd(MK_C_CC_GROUPS, devGroups);
-        DevMarkAdd(MK_C_CC_CARDS, devCards);
-        DevMarkAdd(MK_C_CC_OBJS, devObjs);
-        DevMarkAdd(MK_C_CC_CARD_MARKED, devMarked);
+        bool reclean = pass > 1;
+        DevMarkAdd(reclean ? MK_C_RC_GROUPS : MK_C_CC_GROUPS, devGroups);
+        DevMarkAdd(reclean ? MK_C_RC_CARDS : MK_C_CC_CARDS, devCards);
+        DevMarkAdd(reclean ? MK_C_RC_OBJS : MK_C_CC_OBJS, devObjs);
+        DevMarkAdd(reclean ? MK_C_RC_CARD_MARKED : MK_C_CC_CARD_MARKED, devMarked);
         DevMarkAdd(MK_C_CC_ALLOCATING, devAllocating);
         DevMarkAdd(MK_C_CC_CLEAN_DEFERRED, devDeferred);
     }

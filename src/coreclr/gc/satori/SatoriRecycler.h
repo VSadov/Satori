@@ -334,6 +334,8 @@ private:
     bool m_concurrentCardsDone;
     bool m_concurrentHandlesDone;
     volatile int m_concurrentCleaningState;
+    // the passes of concurrent cleaning that this GC has started (see gcConcCleanPasses)
+    int m_ccCleanPasses;
 
     // the rounds of marking through dependent handles (see MarkDependentHandlesConcurrent)
     volatile int m_ccDhState;
@@ -649,6 +651,8 @@ private:
         MK_EV_SUSPENDED,
         // the first round of concurrent marking through dependent handles starts (after the cleaning pass)
         MK_EV_DH,
+        // the second pass of concurrent cleaning starts (after the dependent handle rounds, see gcConcCleanPasses)
+        MK_EV_RECLEAN,
         MK_EVENTS
     };
 
@@ -735,6 +739,12 @@ private:
         MK_C_FIN_DEFERRED,
         // the handles that an earlier GC deferred and that this pause had to free
         MK_C_FIN_PAUSE_FREES,
+        // the passes of concurrent cleaning after the first: as MK_C_CC_GROUPS, MK_C_CC_CARDS, MK_C_CC_OBJS, MK_C_CC_CARD_MARKED,
+        // which then count only the first pass
+        MK_C_RC_GROUPS,
+        MK_C_RC_CARDS,
+        MK_C_RC_OBJS,
+        MK_C_RC_CARD_MARKED,
         MK_COUNTS
     };
 

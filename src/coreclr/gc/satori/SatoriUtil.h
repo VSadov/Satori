@@ -845,6 +845,15 @@ public:
         return n < 0 ? 4 : (int)min(n, (int64_t)INT32_MAX);
     }
 
+    // DOTNET_gcConcCleanPasses (experimental)
+    // How many passes of card cleaning a concurrent GC may do before its blocking phase.
+    // At most 7, as the passes of a GC have their own restart states. (see CleanCardsConcurrentCore)
+    static int ConcCleanPasses()
+    {
+        int64_t n = GCConfig::GetConcCleanPasses();
+        return n < 1 ? 1 : (int)min(n, (int64_t)7);
+    }
+
     // DOTNET_gcDeferHandleFrees (experimental)
     // The handles of weak references that a blocking GC finalizes are freed after the pause, when GCs can be concurrent.
     static bool IsDeferHandleFrees()
