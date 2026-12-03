@@ -1505,7 +1505,7 @@ int64_t SatoriRecycler::HelpQuantumOsTicks()
                 6); // 15 usec
 }
 
-bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
+bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority)
 {
 
     if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
@@ -1655,7 +1655,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         // only one thread will win and drive this stage, others may help.
         // DEVLOG
         DevHelpStep(HS_PREP);
-        BlockingMarkForConcurrent();
+        ranPrep = BlockingMarkForConcurrent(&prepPriority);
     }
 
     if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
@@ -1738,6 +1738,10 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
         m_concurrentCleaningState == CC_CLEAN_STATE_CLEANING ||
         !m_workList->IsEmpty();
 
+    // set if this thread drives the marking of stacks, see BlockingMarkForConcurrent
+    bool ranPrep = false;
+    int prepPriority = 0;
+
     if (moreWork && m_concurrentCleaningState != CC_CLEAN_STATE_WAIT_FOR_HELPERS)
     {
         Interlocked::Increment(&m_ccHelpersNum);
@@ -1745,7 +1749,7 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
         {
             // DEVLOG
             bool devHelp = DevHelpEnter();
-            moreWork = HelpOnceCoreInner(minQuantum);
+            moreWork = HelpOnceCoreInner(minQuantum, ranPrep, prepPriority);
             // DEVLOG
             if (devHelp)
             {
@@ -1819,6 +1823,13 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             // Publish the ticket and the pass before a helper can start cleaning.
             VolatileStore((int*)&m_concurrentCleaningState, (int)CC_CLEAN_STATE_CLEANING);
         }
+    }
+
+    if (ranPrep)
+    {
+        // We no longer count as a helper, and if we were the last one, the cleaning has started.
+        // Now the app threads we restarted may preempt us.
+        SatoriUtil::RestoreCurrentThreadPriority(prepPriority);
     }
 
     // If we are done cleaning and see no work, start blocking collection.
@@ -2010,7 +2021,9 @@ void SatoriRecycler::ConcurrentPhasePrepFn(gc_alloc_context* gcContext, void* pa
     }
 }
 
-void SatoriRecycler::BlockingMarkForConcurrent()
+// Returns true if this thread drove the stage. It then still runs at a boosted priority, which the caller restores
+// to *pPriority once it no longer counts as a helper.
+bool SatoriRecycler::BlockingMarkForConcurrent(int* pPriority)
 {
     int targetState = CC_MARK_STATE_SUSPENDING_EE;
     if (Interlocked::CompareExchange(&m_ccStackMarkState, CC_MARK_STATE_SUSPENDING_EE, CC_MARK_STATE_NONE) == CC_MARK_STATE_NONE)
@@ -2082,8 +2095,14 @@ void SatoriRecycler::BlockingMarkForConcurrent()
         // DEVLOG
         DevMarkEvent(MK_EV_PREP_END);
         GCToEEInterface::RestartEE(false);
-        SatoriUtil::RestoreCurrentThreadPriority(priority);
+
+        // Not restoring the priority yet. The cleaning cannot start while we count as a helper, and the app threads
+        // that were just restarted would preempt us, often for a scheduler quantum.
+        *pPriority = priority;
+        return true;
     }
+
+    return false;
 }
 
 int SatoriRecycler::MaxWorkers()

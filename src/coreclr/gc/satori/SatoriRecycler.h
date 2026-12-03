@@ -126,7 +126,7 @@ public:
     void ShutDown();
 
     void BlockingMarkForConcurrentImpl();
-    void BlockingMarkForConcurrent();
+    bool BlockingMarkForConcurrent(int* pPriority);
     void MaybeAskForHelp();
 
     SatoriRegion* TryGetReusable(size_t minFree);
@@ -1086,7 +1086,7 @@ private:
     void MaybeAskForHelpOnce(bool& askedForHelp);
     void RunWithHelp(void(SatoriRecycler::* method)());
     bool HelpOnceCore(bool minQuantum);
-    bool HelpOnceCoreInner(bool minQuantum);
+    bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority);
 
     void PushToEphemeralQueues(SatoriRegion* region);
     void PushToTenuredQueues(SatoriRegion* region);
