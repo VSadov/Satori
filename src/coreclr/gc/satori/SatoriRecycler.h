@@ -612,6 +612,131 @@ private:
         volatile int64_t m_workCount[INCR_DEV_WORKS];
     };
 
+    // DEVLOG: where the marking of a GC goes (the MK line). The concurrent stage is a timeline of events, in ticks from
+    // the start of the GC. The blocking mark is split into its stages, and the work in them is summed over the threads.
+    enum MarkDevEvent
+    {
+        // the barrier is concurrent, marking may start
+        MK_EV_BARRIER,
+        // prep starts suspending EE, EE is suspended, EE is restarted
+        MK_EV_PREP,
+        MK_EV_PREP_SUSPENDED,
+        MK_EV_PREP_END,
+        // the concurrent cleaning pass starts and is done
+        MK_EV_CLEAN,
+        MK_EV_CLEAN_DONE,
+        // the switch to blocking, then the blocking GC starts suspending EE (the pause starts here) and EE is suspended
+        MK_EV_BLOCK,
+        MK_EV_SUSPEND,
+        MK_EV_SUSPENDED,
+        MK_EVENTS
+    };
+
+    // the ends of the stages of BlockingMark
+    enum MarkDevStage
+    {
+        MK_ST_START,
+        MK_ST_STRONG,
+        MK_ST_DH,
+        MK_ST_AFTER,
+        MK_ST_SWEAK,
+        MK_ST_FIN,
+        MK_ST_NEWR,
+        MK_ST_END,
+        MK_STAGES
+    };
+
+    enum MarkDevWork
+    {
+        // MarkStrongReferencesWorker, all of it, and its root scans
+        MK_W_STRONG,
+        MK_W_OWN_STACK,
+        MK_W_HANDLES,
+        // all stacks, the f-queue and demoted objects
+        MK_W_ROOTS,
+        // all blocking drains and cleanings, in any stage
+        MK_W_DRAIN,
+        MK_W_CLEAN,
+        MK_W_HAS_DIRTY,
+        // dependent handle scans (the initial one and the rescans), short weak handles, finalizable regions, critical finalizables
+        MK_W_DH,
+        MK_W_SWEAK,
+        MK_W_FIN,
+        MK_W_CF,
+        MK_WORKS
+    };
+
+    enum MarkDevCount
+    {
+        // concurrent draining: objects scanned and marked, references not marked since the child was in a thread-local region
+        MK_C_CC_SCANNED,
+        MK_C_CC_MARKED,
+        MK_C_CC_DEFERRED,
+        // concurrent cleaning: dirty groups and cards cleaned, marked objects visited in them and the children that they marked,
+        // dirty groups left for later since their region was allocating (or not ready), references not marked as above
+        MK_C_CC_GROUPS,
+        MK_C_CC_CARDS,
+        MK_C_CC_OBJS,
+        MK_C_CC_CARD_MARKED,
+        MK_C_CC_ALLOCATING,
+        MK_C_CC_CLEAN_DEFERRED,
+        // blocking draining: objects scanned and marked, the marked ones that are in Gen0/Gen1 regions, and their bytes
+        MK_C_SCANNED,
+        MK_C_MARKED,
+        MK_C_MARKED_BYTES,
+        MK_C_YOUNG,
+        MK_C_YOUNG_BYTES,
+        // blocking cleaning: dirty groups (and the ones in Gen0/Gen1 regions) and cards cleaned, marked objects visited
+        // in them and the children that they marked
+        MK_C_GROUPS,
+        MK_C_YOUNG_GROUPS,
+        MK_C_CARDS,
+        MK_C_OBJS,
+        MK_C_CARD_MARKED,
+        // rounds of DrainAndCleanWorker (all threads) and of MarkNewReachable
+        MK_C_ROUNDS,
+        MK_C_NEW_REACHABLE,
+        // dependent handles: partitions scanned (all passes) and secondaries marked by the scans
+        MK_C_DH_PARTS,
+        MK_C_DH_PROMOTED,
+        // finalizable regions scanned, the tracked finalizables in them, the unreachable ones, and the ones of those
+        // finalized eagerly (weak references, their handle is freed right there)
+        MK_C_FIN_REGIONS,
+        MK_C_FIN_ITEMS,
+        MK_C_FIN_DEAD,
+        MK_C_FIN_EAGER,
+        MK_COUNTS
+    };
+
+    // a snapshot of the drain at the end of each stage of BlockingMark
+    enum MarkDevSnap
+    {
+        MK_S_MARKED,
+        MK_S_MARKED_BYTES,
+        MK_S_YOUNG_BYTES,
+        MK_S_DRAIN_BUSY,
+        MK_SNAPS
+    };
+
+    struct MarkDevProfile
+    {
+        int64_t m_start;
+        int64_t m_event[MK_EVENTS];
+        int64_t m_stage[MK_STAGES];
+        // GetTotalAllocatedBytes at the start, at prep and at the switch to blocking
+        size_t m_allocated[3];
+        size_t m_seq;
+        // threads that did strong marking, and when they started, from the start of the blocking mark
+        volatile int m_strongThreads;
+        volatile size_t m_strongLastJoin;
+        volatile int64_t m_strongJoinSum;
+        volatile int64_t m_busy[MK_WORKS];
+        volatile int64_t m_count[MK_COUNTS];
+        int64_t m_snap[MK_STAGES][MK_SNAPS];
+        // the longest scan of a single finalizable region
+        volatile size_t m_finMaxRegion;
+    };
+
     struct DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) IncrSummaryShard
     {
         // a spin lock - the critical section is a few moves in a small heap
@@ -785,6 +910,7 @@ private:
         size_t m_selectedObjs;
         double m_selectedRefsEstimate;
         IncrDevProfile m_prof;
+        MarkDevProfile m_mark;
     };
 
     IncrDevStats m_incrDev;
@@ -796,6 +922,16 @@ private:
     void DevPhaseEnd(int phase);
     // a thread did a piece of work of the phase, from start (DevTicks) to now
     void DevWork(int phase, int work, int64_t start);
+    // the marking profile (see MarkDevProfile). Starts with the GC, events and stages are noted once.
+    void DevMarkStart();
+    void DevMarkEvent(int ev);
+    void DevMarkStage(int stage);
+    // a thread did a piece of marking work, from start (DevMarkTicks) to now
+    void DevMarkWork(int work, int64_t start);
+    void DevMarkJoin(int64_t start);
+    void DevMarkAdd(int counter, int64_t value);
+    // MarkFn<false> that counts the secondaries that the dependent handle scans mark
+    static void DevMarkFnDh(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags);
     static int IncrDevClassify(SatoriRegion* region, bool gen1);
     static void IncrDevCount(IncrDevCensus& census, SatoriRegion* region, int cls);
     void IncrDevTakeCensus();

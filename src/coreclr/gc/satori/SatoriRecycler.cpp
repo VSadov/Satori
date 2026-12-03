@@ -156,6 +156,87 @@ void SatoriRecycler::DevWork(int phase, int work, int64_t start)
     }
 }
 
+// DEVLOG: the marking profile (see MarkDevProfile)
+static thread_local size_t t_markDevSeq;
+static size_t s_markDevSeq;
+
+// ticks, when logging, otherwise 0
+static int64_t DevMarkTicks()
+{
+    return s_devState == 1 ? minipal_hires_ticks() : 0;
+}
+
+void SatoriRecycler::DevMarkStart()
+{
+    if (DevLogEnabled())
+    {
+        MarkDevProfile& m = m_incrDev.m_mark;
+        memset((void*)&m, 0, sizeof(m));
+        m.m_seq = ++s_markDevSeq;
+        m.m_allocated[0] = m_heap->Allocator()->GetTotalAllocatedBytes();
+        m.m_start = minipal_hires_ticks();
+    }
+}
+
+void SatoriRecycler::DevMarkEvent(int ev)
+{
+    if (s_devState == 1)
+    {
+        MarkDevProfile& m = m_incrDev.m_mark;
+        // several threads may get here, the first one is good enough
+        if (m.m_event[ev] == 0)
+        {
+            m.m_event[ev] = minipal_hires_ticks();
+            if (ev == MK_EV_PREP_SUSPENDED || ev == MK_EV_BLOCK)
+            {
+                m.m_allocated[ev == MK_EV_PREP_SUSPENDED ? 1 : 2] = m_heap->Allocator()->GetTotalAllocatedBytes();
+            }
+        }
+    }
+}
+
+void SatoriRecycler::DevMarkStage(int stage)
+{
+    if (s_devState == 1)
+    {
+        MarkDevProfile& m = m_incrDev.m_mark;
+        m.m_stage[stage] = minipal_hires_ticks();
+        // stages end after their workers are gone, so the counters are complete
+        m.m_snap[stage][MK_S_MARKED] = m.m_count[MK_C_MARKED];
+        m.m_snap[stage][MK_S_MARKED_BYTES] = m.m_count[MK_C_MARKED_BYTES];
+        m.m_snap[stage][MK_S_YOUNG_BYTES] = m.m_count[MK_C_YOUNG_BYTES];
+        m.m_snap[stage][MK_S_DRAIN_BUSY] = m.m_busy[MK_W_DRAIN];
+    }
+}
+
+void SatoriRecycler::DevMarkWork(int work, int64_t start)
+{
+    if (start != 0)
+    {
+        Interlocked::ExchangeAdd64(&m_incrDev.m_mark.m_busy[work], minipal_hires_ticks() - start);
+    }
+}
+
+void SatoriRecycler::DevMarkJoin(int64_t start)
+{
+    MarkDevProfile& m = m_incrDev.m_mark;
+    if (start != 0 && t_markDevSeq != m.m_seq)
+    {
+        t_markDevSeq = m.m_seq;
+        Interlocked::Increment(&m.m_strongThreads);
+        Interlocked::ExchangeAdd64(&m.m_strongJoinSum, start - m.m_stage[MK_ST_START]);
+        DevMax(&m.m_strongLastJoin, start - m.m_stage[MK_ST_START]);
+    }
+}
+
+void SatoriRecycler::DevMarkAdd(int counter, int64_t value)
+{
+    if (s_devState == 1 && value != 0)
+    {
+        Interlocked::ExchangeAdd64(&m_incrDev.m_mark.m_count[counter], value);
+    }
+}
+
 void SatoriRecycler::DevCaptureGc(IncrDevStats& snapshot, size_t pauseUsecs)
 {
     if (!DevLogEnabled())
@@ -257,6 +338,82 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
                 fprintf(s_devOut, " %s=%.1f %s.end=%.1f %s.n=%lld",
                     works[w], (double)p.m_workBusy[w] * usPerTick, works[w], (double)p.m_workEnd[w] * usPerTick,
                     works[w], (long long)p.m_workCount[w]);
+            }
+        }
+
+        fprintf(s_devOut, "\n");
+    }
+
+    // the marking profile, every GC. Events are from the start of the GC, -1 when they did not happen, stages are their lengths,
+    // works are busy time summed over threads. (microseconds)
+    {
+        static const char* events[MK_EVENTS] = { "barrier", "prep", "prepSusp", "prepEnd", "clean", "cleanDone", "block", "susp", "suspended" };
+        static const char* stages[MK_STAGES] = { "", "strong", "dh", "after", "sweak", "fin", "newr", "lweak" };
+        static const char* works[MK_WORKS] = { "strong", "own", "hnd", "roots", "drain", "clean", "hasDirty", "dh", "sweakScan", "finScan", "cfScan" };
+        static const char* counts[MK_COUNTS] =
+        {
+            "cc.scanned", "cc.marked", "cc.deferred", "cc.groups", "cc.cards", "cc.objs", "cc.cardMarked", "cc.allocating", "cc.cleanDeferred",
+            "scanned", "marked", "markedMB", "young", "youngMB", "groups", "youngGroups", "cards", "objs", "cardMarked",
+            "rounds", "newReachable", "dhParts", "dhPromoted", "finRegions", "finItems", "finDead", "finEager"
+        };
+
+        const MarkDevProfile& m = s.m_mark;
+        double usPerTick = 1000000.0 / (double)minipal_hires_tick_frequency();
+        fprintf(s_devOut, "MK t=%zu idx=%zu gen=%d conc=%d", s.m_tMs, s.m_gcIndex, s.m_generation, (int)s.m_concurrent);
+        for (int e = 0; e < MK_EVENTS; e++)
+        {
+            fprintf(s_devOut, " ev.%s=%.0f", events[e], m.m_event[e] != 0 ? (double)(m.m_event[e] - m.m_start) * usPerTick : -1.0);
+        }
+
+        // allocated from the start to prep, and from prep (or the start) to the switch to blocking
+        size_t atPrep = m.m_allocated[1] != 0 ? m.m_allocated[1] : m.m_allocated[0];
+        fprintf(s_devOut, " allocPrep=%.1f allocBlock=%.1f",
+            (double)(int64_t)(atPrep - m.m_allocated[0]) / MB,
+            m.m_allocated[2] != 0 ? (double)(int64_t)(m.m_allocated[2] - atPrep) / MB : 0.0);
+
+        // in the pause before marking: EE suspended to workers gone, then sweeping
+        const IncrDevProfile& p = s.m_prof;
+        fprintf(s_devOut, " pre.wait=%.0f pre.sweep=%.0f",
+            m.m_event[MK_EV_SUSPENDED] != 0 && p.m_stage[INCR_DEV_ST_START] != 0 ?
+                (double)(p.m_stage[INCR_DEV_ST_START] - m.m_event[MK_EV_SUSPENDED]) * usPerTick : 0.0,
+            p.m_stage[INCR_DEV_ST_START] != 0 && p.m_stage[INCR_DEV_ST_SWEPT] != 0 ?
+                (double)(p.m_stage[INCR_DEV_ST_SWEPT] - p.m_stage[INCR_DEV_ST_START]) * usPerTick : 0.0);
+
+        for (int st = 1; st < MK_STAGES; st++)
+        {
+            fprintf(s_devOut, " mk.%s=%.0f", stages[st],
+                m.m_stage[st] != 0 && m.m_stage[st - 1] != 0 ? (double)(m.m_stage[st] - m.m_stage[st - 1]) * usPerTick : 0.0);
+        }
+
+        // what the drains marked in each stage (MB, of that in Gen0/Gen1 regions) and their busy time summed over threads
+        for (int st = 1; st < MK_STAGES; st++)
+        {
+            bool both = m.m_stage[st] != 0 && m.m_stage[st - 1] != 0;
+            fprintf(s_devOut, " smb.%s=%.1f syb.%s=%.1f sdr.%s=%.0f",
+                stages[st], both ? (double)(m.m_snap[st][MK_S_MARKED_BYTES] - m.m_snap[st - 1][MK_S_MARKED_BYTES]) / MB : 0.0,
+                stages[st], both ? (double)(m.m_snap[st][MK_S_YOUNG_BYTES] - m.m_snap[st - 1][MK_S_YOUNG_BYTES]) / MB : 0.0,
+                stages[st], both ? (double)(m.m_snap[st][MK_S_DRAIN_BUSY] - m.m_snap[st - 1][MK_S_DRAIN_BUSY]) * usPerTick : 0.0);
+        }
+
+        fprintf(s_devOut, " finMaxRegion=%.0f", (double)m.m_finMaxRegion * usPerTick);
+
+        fprintf(s_devOut, " thr=%d join.last=%.0f join.avg=%.0f", m.m_strongThreads, (double)m.m_strongLastJoin * usPerTick,
+            m.m_strongThreads != 0 ? (double)m.m_strongJoinSum * usPerTick / m.m_strongThreads : 0.0);
+
+        for (int w = 0; w < MK_WORKS; w++)
+        {
+            fprintf(s_devOut, " w.%s=%.0f", works[w], (double)m.m_busy[w] * usPerTick);
+        }
+
+        for (int c = 0; c < MK_COUNTS; c++)
+        {
+            if (c == MK_C_MARKED_BYTES || c == MK_C_YOUNG_BYTES)
+            {
+                fprintf(s_devOut, " %s=%.1f", counts[c], (double)m.m_count[c] / MB);
+            }
+            else
+            {
+                fprintf(s_devOut, " %s=%lld", counts[c], (long long)m.m_count[c]);
             }
         }
 
@@ -1005,6 +1162,9 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
 
     if (Interlocked::CompareExchange(&m_gcState, newState, GC_STATE_NONE) == GC_STATE_NONE)
     {
+        // DEVLOG
+        DevMarkStart();
+
         VolatileStore(&m_gcStartSequence, m_gcStartSequence + 1);
 
         CollectionRequest& gen1Request = m_compactionRequests[0];
@@ -1148,6 +1308,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
             ToggleWriteBarrier(BARRIER_STATE_CONCURRENT, /* eeSuspended */ false);
             // the toggle above is a fence, so the switch is published to everyone by now.
             VolatileStore((int*)&m_barrierState, BARRIER_STATE_CONCURRENT);
+            // DEVLOG
+            DevMarkEvent(MK_EV_BARRIER);
         }
         else if (m_barrierState != BARRIER_STATE_CONCURRENT)
         {
@@ -1260,6 +1422,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         else
         {
             m_concurrentCleaningState = CC_CLEAN_STATE_DONE;
+            // DEVLOG
+            DevMarkEvent(MK_EV_CLEAN_DONE);
         }
     }
 
@@ -1340,6 +1504,8 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             IncrementCardScanTicket();
             // Publish the ticket before a helper can start cleaning.
             VolatileStore((int*)&m_concurrentCleaningState, (int)CC_CLEAN_STATE_CLEANING);
+            // DEVLOG
+            DevMarkEvent(MK_EV_CLEAN);
         }
     }
 
@@ -1363,6 +1529,8 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             // in such degenerate case we still may want to wrap it up and and block.
             if (Interlocked::CompareExchange(&m_gcState, GC_STATE_BLOCKING, GC_STATE_CONCURRENT) == GC_STATE_CONCURRENT)
             {
+                // DEVLOG
+                DevMarkEvent(MK_EV_BLOCK);
                 BlockingCollect();
             }
         }
@@ -1542,7 +1710,11 @@ void SatoriRecycler::BlockingMarkForConcurrent()
 
         size_t blockingStart = minipal_hires_ticks();
         int priority = SatoriUtil::BoostCurrentThreadPriority();
+        // DEVLOG
+        DevMarkEvent(MK_EV_PREP);
         GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
+        // DEVLOG
+        DevMarkEvent(MK_EV_PREP_SUSPENDED);
 
         // The barrier became concurrent while EE was running. EE is suspended now anyway, so let it switch to
         // barrier code that assumes concurrent marking rather than checks the barrier state.
@@ -1592,6 +1764,8 @@ void SatoriRecycler::BlockingMarkForConcurrent()
         m_gcAccmulatingDurationUsecs[m_condemnedGeneration] += blockingDuration / m_osTicksPerMicro;
         UpdateGcCounters(blockingStart);
 
+        // DEVLOG
+        DevMarkEvent(MK_EV_PREP_END);
         GCToEEInterface::RestartEE(false);
         SatoriUtil::RestoreCurrentThreadPriority(priority);
     }
@@ -1955,7 +2129,11 @@ void SatoriRecycler::BlockingCollect1()
     int priority = SatoriUtil::BoostCurrentThreadPriority();
 
     // stop other threads.
+    // DEVLOG
+    DevMarkEvent(MK_EV_SUSPEND);
     GCToEEInterface::SuspendEE(SUSPEND_FOR_GC);
+    // DEVLOG
+    DevMarkEvent(MK_EV_SUSPENDED);
 
     BlockingCollectImpl();
 
@@ -1988,7 +2166,11 @@ void SatoriRecycler::BlockingCollect2()
     int priority = SatoriUtil::BoostCurrentThreadPriority();
 
     // stop other threads.
+    // DEVLOG
+    DevMarkEvent(MK_EV_SUSPEND);
     GCToEEInterface::SuspendEE(SUSPEND_FOR_GC);
+    // DEVLOG
+    DevMarkEvent(MK_EV_SUSPENDED);
 
     BlockingCollectImpl();
 
@@ -2342,9 +2524,13 @@ void SatoriRecycler::BlockingMark()
     //     for GC marking only cares about blocking/final marking phase.
     GCToEEInterface::BeforeGcScanRoots(m_condemnedGeneration, /* is_bgc */ false, /* is_concurrent */ false);
 
+    // DEVLOG: stages of the blocking mark
+    DevMarkStage(MK_ST_START);
     MarkStrongReferences();
+    DevMarkStage(MK_ST_STRONG);
     ASSERT_NO_WORK();
     DependentHandlesScan();
+    DevMarkStage(MK_ST_DH);
     ASSERT_NO_WORK();
 
 #ifdef FEATURE_JAVAMARSHAL
@@ -2357,12 +2543,17 @@ void SatoriRecycler::BlockingMark()
     // The object may stay around for finalization and become F-reachable, so the check needs to happen here.
     ScanContext sc;
     GCToEEInterface::AfterGcScanRoots(m_condemnedGeneration, max_generation, &sc);
+    DevMarkStage(MK_ST_AFTER);
 
     ShortWeakPtrScan();
+    DevMarkStage(MK_ST_SWEAK);
     ScanFinalizables();
+    DevMarkStage(MK_ST_FIN);
     MarkNewReachable();
+    DevMarkStage(MK_ST_NEWR);
     ASSERT_NO_WORK();
     LongWeakPtrScan();
+    DevMarkStage(MK_ST_END);
 }
 
 void SatoriRecycler::DrainAndCleanWorker()
@@ -2371,6 +2562,8 @@ void SatoriRecycler::DrainAndCleanWorker()
     {
         DrainMarkQueues();
         CleanCards();
+        // DEVLOG
+        DevMarkAdd(MK_C_ROUNDS, 1);
     } while (!m_workList->IsEmpty() || HasDirtyCards());
 }
 
@@ -2381,6 +2574,8 @@ void SatoriRecycler::MarkNewReachable()
     // we will just check for simplicity.
     while (!m_workList->IsEmpty() || HasDirtyCards())
     {
+        // DEVLOG
+        DevMarkAdd(MK_C_NEW_REACHABLE, 1);
         RunWithHelp(&SatoriRecycler::DrainAndCleanWorker);
         DependentHandlesRescan();
     }
@@ -2407,12 +2602,20 @@ void SatoriRecycler::MarkStrongReferences()
 
 void SatoriRecycler::MarkStrongReferencesWorker()
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
+    DevMarkJoin(devStart);
+
     // in concurrent case the current stack is unlikely to have anything unmarked
     // it is still preferred to look at own stack on the same thread.
     // this will also ask for help.
     MarkOwnStackAndDrainQueues();
+    int64_t devRoots = DevMarkTicks();
     MarkHandles();
+    DevMarkWork(MK_W_HANDLES, devRoots);
+    devRoots = DevMarkTicks();
     MarkAllStacksFinalizationAndDemotedRoots();
+    DevMarkWork(MK_W_ROOTS, devRoots);
 
     if (m_condemnedGeneration == 1)
     {
@@ -2421,6 +2624,7 @@ void SatoriRecycler::MarkStrongReferencesWorker()
     }
 
     DrainAndCleanWorker();
+    DevMarkWork(MK_W_STRONG, devStart);
 }
 
 void SatoriRecycler::ASSERT_NO_WORK()
@@ -2795,7 +2999,10 @@ void SatoriRecycler::MarkOwnStackAndDrainQueues()
             if (Interlocked::CompareExchange(&aContext->alloc_count, currentScanTicket, threadScanTicket) == threadScanTicket)
             {
                 MaybeAskForHelp();
+                // DEVLOG
+                int64_t devStart = DevMarkTicks();
                 MarkOwnStack(aContext, &markContext);
+                DevMarkWork(MK_W_OWN_STACK, devStart);
             }
         }
     }
@@ -3058,6 +3265,18 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
     // does not change during a GC. a local copy is not reloaded from the recycler for every reference.
     const int condemnedGeneration = m_condemnedGeneration;
 
+    // DEVLOG: objects scanned and marked, references deferred to cards
+    size_t devScanned = 0, devMarked = 0, devDeferred = 0;
+    auto devFlush = [&]()
+    {
+        if (s_devState == 1)
+        {
+            DevMarkAdd(MK_C_CC_SCANNED, devScanned);
+            DevMarkAdd(MK_C_CC_MARKED, devMarked);
+            DevMarkAdd(MK_C_CC_DEFERRED, devDeferred);
+        }
+    };
+
     auto pushToChunk = [&](SatoriObject* child)
     {
         if (!dstChunk || !dstChunk->TryPush(child))
@@ -3068,6 +3287,7 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
 
     auto processChild = [&](SatoriObject* child)
     {
+        devMarked++;
         // EXPERIMENT: the type of the child is likely in cache now (see gcIncrRelocMarkCounts)
         recorder.CountLiveBytes(child, recorder.CandidateIndexOf(child));
         if (child->RawGetMethodTable()->ContainsGCPointersOrCollectible())
@@ -3102,6 +3322,8 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
                 }
                 return;
             }
+
+            devDeferred++;
 
             // cannot mark the child in a thread local region. just mark the ref as dirty to visit later.
             // if ref is outside of the containing region, it is a fake ref to collectible allocator.
@@ -3168,6 +3390,7 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
             {
                 o = srcChunk->Pop();
                 srcChunk->PrefetchNext(MARK_PREFETCH_DISTANCE);
+                devScanned++;
 
                 _ASSERTE(o->IsMarkedAtomic());
                 _ASSERTE(!o->IsUnmovable() || o->ContainingRegion()->HasPinnedObjects());
@@ -3200,6 +3423,7 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
         {
             PushOrReturnWorkChunk(srcChunk);
             PushOrReturnWorkChunk(dstChunk);
+            devFlush();
             return true;
         }
 
@@ -3236,6 +3460,7 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
         m_heap->Allocator()->ReturnWorkChunk(dstChunk);
     }
 
+    devFlush();
     return false;
 }
 
@@ -3343,6 +3568,10 @@ void SatoriRecycler::DrainMarkQueuesCore(SatoriWorkChunk* srcChunk)
     // does not change during a GC. a local copy is not reloaded from the recycler for every reference.
     const int condemnedGeneration = m_condemnedGeneration;
 
+    // DEVLOG: objects scanned and marked, and marked ones in Gen0/Gen1 regions
+    const bool dev = s_devState == 1;
+    size_t devScanned = 0, devMarked = 0, devMarkedBytes = 0, devYoung = 0, devYoungBytes = 0;
+
     auto pushToChunk = [&](SatoriObject* child)
     {
         if (!dstChunk || !dstChunk->TryPush(child))
@@ -3353,6 +3582,18 @@ void SatoriRecycler::DrainMarkQueuesCore(SatoriWorkChunk* srcChunk)
 
     auto processChild = [&](SatoriObject* child)
     {
+        if (dev)
+        {
+            size_t size = child->Size();
+            devMarked++;
+            devMarkedBytes += size;
+            if (child->ContainingRegion()->Generation() < 2)
+            {
+                devYoung++;
+                devYoungBytes += size;
+            }
+        }
+
         // EXPERIMENT: the type of the child is likely in cache now (see gcIncrRelocMarkCounts)
         recorder.CountLiveBytes(child, recorder.CandidateIndexOf(child));
         if (child->RawGetMethodTable()->ContainsGCPointersOrCollectible())
@@ -3429,6 +3670,7 @@ void SatoriRecycler::DrainMarkQueuesCore(SatoriWorkChunk* srcChunk)
             {
                 SatoriObject* o = srcChunk->Pop();
                 srcChunk->PrefetchNext(MARK_PREFETCH_DISTANCE);
+                devScanned++;
 
                 _ASSERTE(o->IsMarkedAtomic());
                 _ASSERTE(!o->IsUnmovable() || o->ContainingRegion()->HasPinnedObjects());
@@ -3478,13 +3720,25 @@ void SatoriRecycler::DrainMarkQueuesCore(SatoriWorkChunk* srcChunk)
         _ASSERTE(dstChunk->Count() == 0);
         m_heap->Allocator()->ReturnWorkChunk(dstChunk);
     }
+
+    if (dev)
+    {
+        DevMarkAdd(MK_C_SCANNED, devScanned);
+        DevMarkAdd(MK_C_MARKED, devMarked);
+        DevMarkAdd(MK_C_MARKED_BYTES, devMarkedBytes);
+        DevMarkAdd(MK_C_YOUNG, devYoung);
+        DevMarkAdd(MK_C_YOUNG_BYTES, devYoungBytes);
+    }
 }
 
 void SatoriRecycler::DrainMarkQueues(SatoriWorkChunk* srcChunk)
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
     m_incrRecording ?
         DrainMarkQueuesCore<true>(srcChunk) :
         DrainMarkQueuesCore<false>(srcChunk);
+    DevMarkWork(MK_W_DRAIN, devStart);
 }
 
 // Just a number that is likely be different for different threads making the same call.
@@ -3754,6 +4008,9 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
     // does not change during a GC. a local copy is not reloaded from the recycler for every reference.
     const int condemnedGeneration = m_condemnedGeneration;
 
+    // DEVLOG: dirty groups and cards cleaned, objects visited, children marked, groups skipped, references deferred
+    size_t devGroups = 0, devCards = 0, devObjs = 0, devMarked = 0, devAllocating = 0, devDeferred = 0;
+
     // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
     // Multiply by 2 and add 1 to not intersect with concurrent marking, which uses the same restart state.
     int64_t gcId = m_gcCount[1] * 2 + 1;
@@ -3840,6 +4097,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                         // Not set means the region is not ready to be looked at. The blocking cleaner takes the group.
                         if (region->GenerationAcquire() < 0)
                         {
+                            devAllocating++;
                             continue;
                         }
 
@@ -3862,11 +4120,14 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                             if (region->MaybeAllocatingAcquire())
                             {
                                 // Allocating region is not parseable. Can't do much here.
+                                devAllocating++;
                                 continue;
                             }
 
                             resetValue = Satori::CardState::EPHEMERAL;
                         }
+
+                        devGroups++;
 
                         // invariant check: when marking through cards the gen2 remset stays remset, thus should be marked through on every GC
                         // and should not fall far behind the tickets
@@ -3895,12 +4156,14 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                             }
 
                             size_t start = page->LocationForCard(&cards[j]);
+                            size_t devFirstCard = j;
                             do
                             {
                                 // clean the card since it is going to be visited and marked through.
                                 cards[j++] = resetValue;
                             } while (j < Satori::CARD_BYTES_IN_CARD_GROUP && cards[j] == Satori::CardState::DIRTY);
 
+                            devCards += j - devFirstCard;
                             size_t end = page->LocationForCard(&cards[j]);
                             size_t objLimit = min(end, region->Start() + Satori::REGION_SIZE_GRANULARITY);
 
@@ -3931,6 +4194,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                                 }
 
                                 size_t size = o->Size();
+                                devObjs++;
 
                                 // if (considerAllMarked || o->IsMarkedAtomic())
                                 {
@@ -3953,6 +4217,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                                                     if (!child->IsMarkedOrOlderThan(condemnedGeneration) &&
                                                         recorder.Mark(child, candidateIndex))
                                                     {
+                                                        devMarked++;
                                                         // EXPERIMENT: the child is scanned from the chunk, not via a prefetch queue, so it is counted now
                                                         recorder.CountLiveBytes(child, candidateIndex);
                                                         if (!dstChunk || !dstChunk->TryPush(child))
@@ -3963,6 +4228,8 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
 
                                                     return;
                                                 }
+
+                                                devDeferred++;
 
                                                 // cannot mark stuff in thread local regions. just mark as dirty to visit later.
                                                 // if ref is outside of the containing region, it is a fake ref to collectible allocator.
@@ -4008,6 +4275,16 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
     if (dstChunk)
     {
         m_workList->Push(dstChunk);
+    }
+
+    if (s_devState == 1)
+    {
+        DevMarkAdd(MK_C_CC_GROUPS, devGroups);
+        DevMarkAdd(MK_C_CC_CARDS, devCards);
+        DevMarkAdd(MK_C_CC_OBJS, devObjs);
+        DevMarkAdd(MK_C_CC_CARD_MARKED, devMarked);
+        DevMarkAdd(MK_C_CC_ALLOCATING, devAllocating);
+        DevMarkAdd(MK_C_CC_CLEAN_DEFERRED, devDeferred);
     }
 
     return revisit;
@@ -4172,8 +4449,11 @@ void SatoriRecycler::MarkThroughCards()
 
 bool SatoriRecycler::HasDirtyCards()
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
     bool isDirty = false;
     m_heap->ForEachPageUntil([&](SatoriPage* page) { return page->CardState() == Satori::CardState::DIRTY ? (isDirty = true) : false; });
+    DevMarkWork(MK_W_HAS_DIRTY, devStart);
     return isDirty;
 }
 
@@ -4188,6 +4468,9 @@ void SatoriRecycler::CleanCardsCore()
 
     // does not change during a GC. a local copy is not reloaded from the recycler for every reference.
     const int condemnedGeneration = m_condemnedGeneration;
+
+    // DEVLOG: dirty groups (and ones in Gen0/Gen1 regions) and cards cleaned, objects visited, children marked
+    size_t devGroups = 0, devYoungGroups = 0, devCards = 0, devObjs = 0, devMarked = 0;
 
     m_heap->ForEachPage(
         [&](SatoriPage* page)
@@ -4229,6 +4512,12 @@ void SatoriRecycler::CleanCardsCore()
                             continue;
                         }
 
+                        devGroups++;
+                        if (region->Generation() < 2)
+                        {
+                            devYoungGroups++;
+                        }
+
                         bool considerAllMarked = region->Generation() > condemnedGeneration;
 
                         int8_t* cards = page->CardsForGroup(i);
@@ -4254,12 +4543,14 @@ void SatoriRecycler::CleanCardsCore()
                             }
 
                             size_t start = page->LocationForCard(&cards[j]);
+                            size_t devFirstCard = j;
                             do
                             {
                                 // clean the card since it is going to be visited and marked through.
                                 cards[j++] = resetValue;
                             } while (j < Satori::CARD_BYTES_IN_CARD_GROUP && cards[j] == Satori::CardState::DIRTY);
 
+                            devCards += j - devFirstCard;
                             size_t end = page->LocationForCard(&cards[j]);
                             size_t objLimit = min(end, region->Start() + Satori::REGION_SIZE_GRANULARITY);
 
@@ -4293,6 +4584,7 @@ void SatoriRecycler::CleanCardsCore()
                                 }
 
                                 size_t size = o->Size();
+                                devObjs++;
 
                                 // if (considerAllMarked || o->IsMarkedAtomic())
                                 {
@@ -4312,6 +4604,7 @@ void SatoriRecycler::CleanCardsCore()
                                                 if (!child->IsMarkedOrOlderThan(condemnedGeneration) &&
                                                     recorder.Mark(child, candidateIndex))
                                                 {
+                                                    devMarked++;
                                                     // EXPERIMENT: the child is scanned from the chunk, not via a prefetch queue, so it is counted now
                                                     recorder.CountLiveBytes(child, candidateIndex);
                                                     if (!dstChunk || !dstChunk->TryPush(child))
@@ -4340,13 +4633,25 @@ void SatoriRecycler::CleanCardsCore()
     {
         m_workList->Push(dstChunk);
     }
+
+    if (s_devState == 1)
+    {
+        DevMarkAdd(MK_C_GROUPS, devGroups);
+        DevMarkAdd(MK_C_YOUNG_GROUPS, devYoungGroups);
+        DevMarkAdd(MK_C_CARDS, devCards);
+        DevMarkAdd(MK_C_OBJS, devObjs);
+        DevMarkAdd(MK_C_CARD_MARKED, devMarked);
+    }
 }
 
 void SatoriRecycler::CleanCards()
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
     m_incrRecording ?
         CleanCardsCore<true>() :
         CleanCardsCore<false>();
+    DevMarkWork(MK_W_CLEAN, devStart);
 }
 
 void SatoriRecycler::UpdatePointersThroughCards()
@@ -4570,6 +4875,8 @@ void SatoriRecycler::ShortWeakPtrScan()
 
 void SatoriRecycler::ShortWeakPtrScanWorker()
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
     ScanContext sc;
     sc.promotion = TRUE;
     bool askedForHelp = false;
@@ -4583,6 +4890,9 @@ void SatoriRecycler::ShortWeakPtrScanWorker()
             GCScan::GcShortWeakPtrScan(m_condemnedGeneration, 2, &sc);
         }
     );
+
+    // DEVLOG
+    DevMarkWork(MK_W_SWEAK, devStart);
 }
 
 void SatoriRecycler::LongWeakPtrScan()
@@ -4642,6 +4952,8 @@ void SatoriRecycler::ScanFinalizables()
 
 void SatoriRecycler::ScanAllFinalizableRegionsWorker()
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
     MarkContext c = MarkContext(this);
 
     // every scanned region gets rerouted, so stage the pushes and splice once per destination
@@ -4665,6 +4977,9 @@ void SatoriRecycler::ScanAllFinalizableRegionsWorker()
     {
         m_workList->Push(c.m_WorkChunk);
     }
+
+    // DEVLOG
+    DevMarkWork(MK_W_FIN, devStart);
 }
 
 void SatoriRecycler::ScanFinalizableRegions(SatoriShardedRegionQueue* queue, MarkContext* markContext, SatoriShardedRegionQueue::Batch* pending, SatoriShardedRegionQueue::Batch* eph, SatoriShardedRegionQueue::Batch* ten)
@@ -4673,9 +4988,15 @@ void SatoriRecycler::ScanFinalizableRegions(SatoriShardedRegionQueue* queue, Mar
     if (region)
     {
         MaybeAskForHelp();
+        // DEVLOG: tracked finalizables, unreachable, eagerly finalized
+        bool devOn = s_devState == 1;
+        int64_t devCounts[3] = {};
+        int64_t devRegions = 0;
         do
         {
             _ASSERTE(region->Generation() <= m_condemnedGeneration);
+            // DEVLOG
+            int64_t devStart = devOn ? minipal_hires_ticks() : 0;
             bool hasCF = region->PendFinalizables(
                 [&](SatoriObject* finalizable)
                 {
@@ -4685,8 +5006,16 @@ void SatoriRecycler::ScanFinalizableRegions(SatoriShardedRegionQueue* queue, Mar
                     finalizable->SetMarked();
                     markContext->PushToMarkQueues(finalizable);
                 },
-                m_condemnedGeneration
+                m_condemnedGeneration,
+                devOn ? devCounts : nullptr
             );
+
+            // DEVLOG
+            if (devOn)
+            {
+                devRegions++;
+                DevMax(&m_incrDev.m_mark.m_finMaxRegion, minipal_hires_ticks() - devStart);
+            }
 
             if (hasCF)
             {
@@ -4704,11 +5033,19 @@ void SatoriRecycler::ScanFinalizableRegions(SatoriShardedRegionQueue* queue, Mar
                 }
             }
         } while ((region = queue->TryPopDrainOnly()));
+
+        // DEVLOG
+        DevMarkAdd(MK_C_FIN_REGIONS, devRegions);
+        DevMarkAdd(MK_C_FIN_ITEMS, devCounts[0]);
+        DevMarkAdd(MK_C_FIN_DEAD, devCounts[1]);
+        DevMarkAdd(MK_C_FIN_EAGER, devCounts[2]);
     }
 }
 
 void SatoriRecycler::QueueCriticalFinalizablesWorker()
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
     SatoriShardedRegionQueue::Batch eph(m_ephemeralRegions);
     SatoriShardedRegionQueue::Batch ten(m_tenuredRegions);
 
@@ -4732,6 +5069,9 @@ void SatoriRecycler::QueueCriticalFinalizablesWorker()
         m_ephemeralRegions->Append(&eph);
         m_tenuredRegions->Append(&ten);
     }
+
+    // DEVLOG
+    DevMarkWork(MK_W_CF, devStart);
 }
 
 void SatoriRecycler::DependentHandlesInitialScan()
@@ -4740,8 +5080,20 @@ void SatoriRecycler::DependentHandlesInitialScan()
     RunWithHelp(&SatoriRecycler::DependentHandlesInitialScanWorker);
 }
 
+// DEVLOG: secondaries marked by this thread in the dependent handle scans
+static thread_local int64_t t_devDhPromoted;
+
+void SatoriRecycler::DevMarkFnDh(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags)
+{
+    t_devDhPromoted++;
+    MarkFn</*isConservative*/ false>(ppObject, sc, flags);
+}
+
 void SatoriRecycler::DependentHandlesInitialScanWorker()
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
+    int64_t devParts = 0;
     ScanContext sc;
     sc.promotion = TRUE;
     MarkContext c = MarkContext(this);
@@ -4755,13 +5107,24 @@ void SatoriRecycler::DependentHandlesInitialScanWorker()
             MaybeAskForHelpOnce(askedForHelp);
 
             sc.thread_number = p;
-            GCScan::GcDhInitialScan(MarkFn</*isConservative*/ false>, m_condemnedGeneration, 2, &sc);
+            // DEVLOG: the rescans use the function given here
+            devParts++;
+            GCScan::GcDhInitialScan(devStart != 0 ? &DevMarkFnDh : &MarkFn</*isConservative*/ false>, m_condemnedGeneration, 2, &sc);
         }
     );
 
     if (c.m_WorkChunk != nullptr)
     {
         m_workList->Push(c.m_WorkChunk);
+    }
+
+    // DEVLOG
+    if (devStart != 0)
+    {
+        DevMarkWork(MK_W_DH, devStart);
+        DevMarkAdd(MK_C_DH_PARTS, devParts);
+        DevMarkAdd(MK_C_DH_PROMOTED, t_devDhPromoted);
+        t_devDhPromoted = 0;
     }
 }
 
@@ -4773,6 +5136,9 @@ void SatoriRecycler::DependentHandlesRescan()
 
 void SatoriRecycler::DependentHandlesRescanWorker()
 {
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
+    int64_t devParts = 0;
     ScanContext sc;
     sc.promotion = TRUE;
     MarkContext c = MarkContext(this);
@@ -4788,6 +5154,8 @@ void SatoriRecycler::DependentHandlesRescanWorker()
                 // there is work for us, so maybe there is more
                 MaybeAskForHelpOnce(askedForHelp);
 
+                // DEVLOG
+                devParts++;
                 GCScan::GcDhReScan(&sc);
             }
         }
@@ -4796,6 +5164,15 @@ void SatoriRecycler::DependentHandlesRescanWorker()
     if (c.m_WorkChunk != nullptr)
     {
         m_workList->Push(c.m_WorkChunk);
+    }
+
+    // DEVLOG
+    if (devStart != 0)
+    {
+        DevMarkWork(MK_W_DH, devStart);
+        DevMarkAdd(MK_C_DH_PARTS, devParts);
+        DevMarkAdd(MK_C_DH_PROMOTED, t_devDhPromoted);
+        t_devDhPromoted = 0;
     }
 }
 

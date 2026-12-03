@@ -427,11 +427,14 @@ void SatoriRegion::ForEachFinalizable(F lambda)
 }
 
 template <typename F>
-bool SatoriRegion::PendFinalizables(F markFn, int condemnedGeneration)
+bool SatoriRegion::PendFinalizables(F markFn, int condemnedGeneration, int64_t* devCounts)
 {
     bool hasCF = false;
     size_t items = 0;
     size_t nulls = 0;
+    // DEVLOG
+    int64_t devDead = 0;
+    int64_t devEager = 0;
 
     SatoriFinalizationQueue* q = m_containingPage->Heap()->FinalizationQueue();
     SatoriWorkChunk* chunk = m_finalizableTrackers;
@@ -460,11 +463,16 @@ bool SatoriRegion::PendFinalizables(F markFn, int condemnedGeneration)
                 continue;
             }
 
+            // DEVLOG
+            devDead++;
+
             // eager finalization does not respect suppression (preexisting behavior)
             if (GCToEEInterface::EagerFinalized(finalizable))
             {
                 finalizable = nullptr;
                 nulls++;
+                // DEVLOG
+                devEager++;
             }
             else if (finalizable->IsFinalizationSuppressed())
             {
@@ -556,6 +564,14 @@ bool SatoriRegion::PendFinalizables(F markFn, int condemnedGeneration)
     if (!hasCF && nulls * 2 > items)
     {
        CompactFinalizableTrackers();
+    }
+
+    // DEVLOG
+    if (devCounts)
+    {
+        devCounts[0] += (int64_t)items;
+        devCounts[1] += devDead;
+        devCounts[2] += devEager;
     }
 
     return hasCF;
