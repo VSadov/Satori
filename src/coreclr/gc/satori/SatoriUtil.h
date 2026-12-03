@@ -861,6 +861,13 @@ public:
         return GCConfig::GetDeferHandleFrees();
     }
 
+    // DOTNET_gcBatchHandleFrees (experimental)
+    // The handles that are freed after the pause are freed in batches, which lock each handle table once per batch.
+    static bool IsBatchHandleFrees()
+    {
+        return GCConfig::GetBatchHandleFrees();
+    }
+
     // DOTNET_gcParallel
     static int MaxWorkersCount()
     {

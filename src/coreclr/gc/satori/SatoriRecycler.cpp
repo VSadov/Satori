@@ -5368,10 +5368,40 @@ void SatoriRecycler::FreeDeferredHandles(SatoriWorkChunk* chunk)
     int64_t devStart = DevMarkTicks();
 
     size_t count = chunk->Count();
-    for (size_t i = 0; i < count; i++)
+    if (SatoriUtil::IsBatchHandleFrees())
     {
-        size_t item = (size_t)chunk->Item(i);
-        GCScan::DestroyDeferredHandle((OBJECTHANDLE)(item & ~(size_t)3), (uint32_t)(item & 3));
+        // Many threads may free chunks at once, and freeing one handle at a time contends for the handle caches.
+        // Free the handles of each type together instead. The type is in the low bits. (see DeferHandleDestroy)
+        size_t start = 0;
+        for (uint32_t type = 0; start < count; type++)
+        {
+            _ASSERTE(type <= 3);
+            size_t end = start;
+            for (size_t i = start; i < count; i++)
+            {
+                size_t item = (size_t)chunk->Item(i);
+                if ((item & 3) == type)
+                {
+                    chunk->Item(i) = chunk->Item(end);
+                    chunk->Item(end++) = (SatoriObject*)(item & ~(size_t)3);
+                }
+            }
+
+            if (end > start)
+            {
+                GCScan::DestroyDeferredHandles((OBJECTHANDLE*)&chunk->Item(start), end - start, type);
+            }
+
+            start = end;
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < count; i++)
+        {
+            size_t item = (size_t)chunk->Item(i);
+            GCScan::DestroyDeferredHandle((OBJECTHANDLE)(item & ~(size_t)3), (uint32_t)(item & 3));
+        }
     }
 
     chunk->Clear();
