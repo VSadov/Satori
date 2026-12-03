@@ -777,6 +777,28 @@ private:
         volatile size_t m_finMaxRegion;
     };
 
+    // DEVLOG: who freed the deferred handles (see FreeDeferredHandles)
+    enum
+    {
+        HF_WORKER,
+        HF_APP,
+        HF_PAUSE,
+        HF_KINDS
+    };
+
+    // chunks by how long they took: under 15, 30, 60, 120, 250, 500 usec, and longer
+    static const int HF_BUCKETS = 7;
+
+    // DEVLOG: the freeing of deferred handles, by chunk. Most of it is between GCs, so it accumulates until a GC takes it.
+    struct HandleFreeDevProfile
+    {
+        volatile int64_t m_chunks[HF_KINDS];
+        volatile int64_t m_handles[HF_KINDS];
+        volatile int64_t m_ticks[HF_KINDS];
+        volatile size_t m_maxTicks[HF_KINDS];
+        volatile int64_t m_hist[HF_KINDS][HF_BUCKETS];
+    };
+
     struct DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) IncrSummaryShard
     {
         // a spin lock - the critical section is a few moves in a small heap
@@ -951,6 +973,7 @@ private:
         double m_selectedRefsEstimate;
         IncrDevProfile m_prof;
         MarkDevProfile m_mark;
+        HandleFreeDevProfile m_hf;
     };
 
     IncrDevStats m_incrDev;
@@ -970,6 +993,8 @@ private:
     void DevMarkWork(int work, int64_t start);
     void DevMarkJoin(int64_t start);
     void DevMarkAdd(int counter, int64_t value);
+    // a thread freed a chunk of deferred handles, from start (DevMarkTicks) to now
+    void DevHandleFrees(int64_t start, size_t count);
     // MarkFn<false> that counts the secondaries that the dependent handle scans mark
     static void DevMarkFnDh(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags);
     static int IncrDevClassify(SatoriRegion* region, bool gen1);

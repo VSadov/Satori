@@ -237,6 +237,44 @@ void SatoriRecycler::DevMarkAdd(int counter, int64_t value)
     }
 }
 
+void SatoriRecycler::DevHandleFrees(int64_t start, size_t count)
+{
+    if (start == 0)
+    {
+        return;
+    }
+
+    int64_t ticks = minipal_hires_ticks() - start;
+    int kind = IsBlockingPhase() ? HF_PAUSE : GCToEEInterface::WasCurrentThreadCreatedByGC() ? HF_WORKER : HF_APP;
+    HandleFreeDevProfile& hf = m_incrDev.m_hf;
+    Interlocked::ExchangeAdd64(&hf.m_chunks[kind], (int64_t)1);
+    Interlocked::ExchangeAdd64(&hf.m_handles[kind], (int64_t)count);
+    Interlocked::ExchangeAdd64(&hf.m_ticks[kind], ticks);
+    DevMax(&hf.m_maxTicks[kind], ticks);
+
+    static const int64_t limitsUs[HF_BUCKETS - 1] = { 15, 30, 60, 120, 250, 500 };
+    int64_t us = ticks * 1000000 / minipal_hires_tick_frequency();
+    int b = 0;
+    while (b < HF_BUCKETS - 1 && us >= limitsUs[b])
+    {
+        b++;
+    }
+
+    Interlocked::ExchangeAdd64(&hf.m_hist[kind][b], (int64_t)1);
+}
+
+// DEVLOG: takes what has accumulated. What is added meanwhile stays for the next time.
+static int64_t DevTake(volatile int64_t* location)
+{
+    int64_t value = VolatileLoad(location);
+    if (value != 0)
+    {
+        Interlocked::ExchangeAdd64(location, -value);
+    }
+
+    return value;
+}
+
 void SatoriRecycler::DevCaptureGc(IncrDevStats& snapshot, size_t pauseUsecs)
 {
     if (!DevLogEnabled())
@@ -257,6 +295,21 @@ void SatoriRecycler::DevCaptureGc(IncrDevStats& snapshot, size_t pauseUsecs)
     d.m_postInUse = m_heap->InUseBytes();
     d.m_postCommitted = m_heap->GetBytesCommitted();
     snapshot = d;
+
+    // the workers may be freeing handles already (see BlockingCollectImpl), take what they did so far
+    HandleFreeDevProfile& hf = d.m_hf;
+    for (int k = 0; k < HF_KINDS; k++)
+    {
+        snapshot.m_hf.m_chunks[k] = DevTake(&hf.m_chunks[k]);
+        snapshot.m_hf.m_handles[k] = DevTake(&hf.m_handles[k]);
+        snapshot.m_hf.m_ticks[k] = DevTake(&hf.m_ticks[k]);
+        snapshot.m_hf.m_maxTicks[k] = hf.m_maxTicks[k];
+        hf.m_maxTicks[k] = 0;
+        for (int b = 0; b < HF_BUCKETS; b++)
+        {
+            snapshot.m_hf.m_hist[k][b] = DevTake(&hf.m_hist[k][b]);
+        }
+    }
 
     // the next GC may not select. then it should not look like it did.
     d.m_selected = false;
@@ -420,6 +473,30 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
         }
 
         fprintf(s_devOut, "\n");
+    }
+
+    // the deferred handles freed since the last GC took these, by who freed them (microseconds)
+    {
+        const HandleFreeDevProfile& hf = s.m_hf;
+        if (hf.m_chunks[HF_WORKER] + hf.m_chunks[HF_APP] + hf.m_chunks[HF_PAUSE] != 0)
+        {
+            static const char* kinds[HF_KINDS] = { "w", "a", "p" };
+            static const char* buckets[HF_BUCKETS] = { "lt15", "lt30", "lt60", "lt120", "lt250", "lt500", "ge500" };
+            double usPerTick = 1000000.0 / (double)minipal_hires_tick_frequency();
+            fprintf(s_devOut, "HF t=%zu idx=%zu gen=%d ll=%d", s.m_tMs, s.m_gcIndex, s.m_generation, (int)s.m_lowLatency);
+            for (int k = 0; k < HF_KINDS; k++)
+            {
+                fprintf(s_devOut, " %s.chunks=%lld %s.handles=%lld %s.us=%.0f %s.max=%.0f",
+                    kinds[k], (long long)hf.m_chunks[k], kinds[k], (long long)hf.m_handles[k],
+                    kinds[k], (double)hf.m_ticks[k] * usPerTick, kinds[k], (double)hf.m_maxTicks[k] * usPerTick);
+                for (int b = 0; b < HF_BUCKETS; b++)
+                {
+                    fprintf(s_devOut, " %s.%s=%lld", kinds[k], buckets[b], (long long)hf.m_hist[k][b]);
+                }
+            }
+
+            fprintf(s_devOut, "\n");
+        }
     }
 
     if (s.m_generation == 2 && s.m_hasCensus)
@@ -5287,7 +5364,11 @@ void SatoriRecycler::PushDeferredHandles(SatoriWorkChunk* chunk)
 
 void SatoriRecycler::FreeDeferredHandles(SatoriWorkChunk* chunk)
 {
-    for (size_t i = 0; i < chunk->Count(); i++)
+    // DEVLOG
+    int64_t devStart = DevMarkTicks();
+
+    size_t count = chunk->Count();
+    for (size_t i = 0; i < count; i++)
     {
         size_t item = (size_t)chunk->Item(i);
         GCScan::DestroyDeferredHandle((OBJECTHANDLE)(item & ~(size_t)3), (uint32_t)(item & 3));
@@ -5295,6 +5376,8 @@ void SatoriRecycler::FreeDeferredHandles(SatoriWorkChunk* chunk)
 
     chunk->Clear();
     m_heap->Allocator()->ReturnWorkChunk(chunk);
+    // DEVLOG
+    DevHandleFrees(devStart, count);
     Interlocked::Decrement(&m_deferredHandleFreeCount);
 }
 
