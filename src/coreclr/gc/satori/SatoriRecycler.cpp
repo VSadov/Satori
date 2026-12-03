@@ -263,6 +263,132 @@ void SatoriRecycler::DevHandleFrees(int64_t start, size_t count)
     Interlocked::ExchangeAdd64(&hf.m_hist[kind][b], (int64_t)1);
 }
 
+// DEVLOG: the helper call of this thread (see HandshakeDevProfile). Calls nest - the thread that suspends EE for
+// marking stacks helps while it waits for the other markers. Only the outer call is described.
+struct HelpDevState
+{
+    int depth;
+    int64_t start;
+    int64_t cycles;
+    int step;
+    int64_t stepStart;
+    int maxStep;
+    int64_t maxStepTicks;
+};
+
+static thread_local HelpDevState t_devHelp;
+
+// the CPU time of this thread. Thread cycles are counted with the time stamp counter, so these are GetTimeStamp ticks
+// when that reads the counter.
+static int64_t DevThreadCycles()
+{
+#ifdef TARGET_WINDOWS
+    ULONG64 cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return (int64_t)cycles;
+#else
+    return 0;
+#endif
+}
+
+bool SatoriRecycler::DevHelpEnter()
+{
+    if (s_devState != 1)
+    {
+        return false;
+    }
+
+    HelpDevState& h = t_devHelp;
+    if (h.depth++ == 0)
+    {
+        h.start = minipal_hires_ticks();
+        h.cycles = DevThreadCycles();
+        h.step = HS_ENTER;
+        h.stepStart = h.start;
+        h.maxStep = HS_ENTER;
+        h.maxStepTicks = 0;
+    }
+
+    return true;
+}
+
+static void DevHelpCloseStep(HelpDevState& h, int64_t now)
+{
+    if (now - h.stepStart > h.maxStepTicks)
+    {
+        h.maxStepTicks = now - h.stepStart;
+        h.maxStep = h.step;
+    }
+
+    h.stepStart = now;
+}
+
+void SatoriRecycler::DevHelpStep(int step)
+{
+    HelpDevState& h = t_devHelp;
+    if (s_devState == 1 && h.depth == 1)
+    {
+        DevHelpCloseStep(h, minipal_hires_ticks());
+        h.step = step;
+    }
+}
+
+void SatoriRecycler::DevHelpLeave()
+{
+    HelpDevState& h = t_devHelp;
+    if (--h.depth != 0)
+    {
+        return;
+    }
+
+    // While we are counted as a helper, a wait cannot end and the pass cannot change.
+    // Then a wait is on and we are one of the helpers that it waits for.
+    int pass = m_ccCleanPasses;
+    if (VolatileLoad(&m_concurrentCleaningState) != CC_CLEAN_STATE_WAIT_FOR_HELPERS || pass > 1)
+    {
+        return;
+    }
+
+    int64_t now = minipal_hires_ticks();
+    DevHelpCloseStep(h, now);
+    int64_t cycles = DevThreadCycles() - h.cycles;
+    bool worker = GCToEEInterface::WasCurrentThreadCreatedByGC();
+
+    HandshakeDevProfile& hs = m_incrDev.m_mark.m_hs[pass];
+    Interlocked::Increment(&hs.m_left);
+    if (worker)
+    {
+        Interlocked::Increment(&hs.m_leftWorkers);
+    }
+
+    while (Interlocked::CompareExchange(&hs.m_lock, 1, 0) != 0)
+    {
+        YieldProcessor();
+    }
+
+    if (now > hs.m_lastOut)
+    {
+        hs.m_lastIn = h.start;
+        hs.m_lastOut = now;
+        hs.m_lastWorker = worker;
+        hs.m_lastCycles = cycles;
+        hs.m_lastStep = h.step;
+        hs.m_lastMaxStep = h.maxStep;
+        hs.m_lastMaxStepTicks = h.maxStepTicks;
+    }
+
+    VolatileStore((int*)&hs.m_lock, 0);
+}
+
+void SatoriRecycler::DevHelpWait(int pass)
+{
+    if (s_devState == 1 && pass <= 1)
+    {
+        DevMarkEvent(pass == 0 ? MK_EV_WAIT1 : MK_EV_WAIT2);
+        m_incrDev.m_mark.m_hs[pass].m_helpersAtWait = m_ccHelpersNum;
+    }
+}
+
 // DEVLOG: takes what has accumulated. What is added meanwhile stays for the next time.
 static int64_t DevTake(volatile int64_t* location)
 {
@@ -400,7 +526,7 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
     // the marking profile, every GC. Events are from the start of the GC, -1 when they did not happen, stages are their lengths,
     // works are busy time summed over threads. (microseconds)
     {
-        static const char* events[MK_EVENTS] = { "barrier", "prep", "prepSusp", "prepEnd", "clean", "cleanDone", "block", "susp", "suspended", "dh", "reclean" };
+        static const char* events[MK_EVENTS] = { "barrier", "prep", "prepSusp", "prepEnd", "clean", "cleanDone", "block", "susp", "suspended", "dh", "reclean", "wait1", "wait2" };
         static const char* stages[MK_STAGES] = { "", "strong", "dh", "after", "sweak", "fin", "newr", "lweak" };
         static const char* works[MK_WORKS] = { "strong", "own", "hnd", "roots", "drain", "clean", "hasDirty", "dh", "sweakScan", "finScan", "cfScan", "ccdh" };
         static const char* counts[MK_COUNTS] =
@@ -425,6 +551,32 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
         fprintf(s_devOut, " allocPrep=%.1f allocBlock=%.1f",
             (double)(int64_t)(atPrep - m.m_allocated[0]) / MB,
             m.m_allocated[2] != 0 ? (double)(int64_t)(m.m_allocated[2] - atPrep) / MB : 0.0);
+
+        // the waits for the helpers to leave before the first and the second pass of cleaning: the helpers when the wait
+        // started, the ones that left during it (workers among them), and the last one to leave - when its call started and
+        // when it left (from the start of the GC), whether it is a worker, the CPU time of its call, the step it left from,
+        // its longest step and how long that took
+        {
+            static const char* steps[HS_STEPS] = { "enter", "stacks", "sweep", "barrier", "demReuse", "ownStack", "demDrain",
+                "handles", "cards", "preDrain", "prep", "cleanSkip", "clean", "ccdh", "drain" };
+            double usPerTimeStamp = 1.0 / (double)SatoriUtil::TimeStampTicksPerUsec();
+            for (int k = 0; k < 2; k++)
+            {
+                const HandshakeDevProfile& hs = m.m_hs[k];
+                bool any = hs.m_lastOut != 0;
+                fprintf(s_devOut,
+                    " hs%d.n=%d hs%d.left=%d hs%d.leftW=%d hs%d.in=%.0f hs%d.out=%.0f hs%d.w=%d hs%d.cpu=%.0f"
+                    " hs%d.step=%s hs%d.maxStep=%s hs%d.maxStepUs=%.0f",
+                    k + 1, hs.m_helpersAtWait, k + 1, hs.m_left, k + 1, hs.m_leftWorkers,
+                    k + 1, any ? (double)(hs.m_lastIn - m.m_start) * usPerTick : -1.0,
+                    k + 1, any ? (double)(hs.m_lastOut - m.m_start) * usPerTick : -1.0,
+                    k + 1, any ? hs.m_lastWorker : -1,
+                    k + 1, any ? (double)hs.m_lastCycles * usPerTimeStamp : -1.0,
+                    k + 1, any ? steps[hs.m_lastStep] : "-",
+                    k + 1, any ? steps[hs.m_lastMaxStep] : "-",
+                    k + 1, any ? (double)hs.m_lastMaxStepTicks * usPerTick : -1.0);
+            }
+        }
 
         // in the pause before marking: EE suspended to workers gone, then sweeping
         const IncrDevProfile& p = s.m_prof;
@@ -1359,6 +1511,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
     if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
     {
         _ASSERTE(IsBarrierConcurrent());
+        // DEVLOG
+        DevHelpStep(HS_STACKS);
         // help with marking stacks and f-queue, this is urgent since EE is stopped for this.
         BlockingMarkForConcurrentImpl();
     }
@@ -1370,6 +1524,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
     // since the regions must be swept before we can use FindObject
     if (m_ccStackMarkState == CC_MARK_STATE_NONE)
     {
+        // DEVLOG
+        DevHelpStep(HS_SWEEP);
         if (DrainDeferredSweepQueueConcurrent(deadline))
         {
             return true;
@@ -1389,6 +1545,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         if (origBarrierState != BARRIER_STATE_SWITCHING &&
             Interlocked::CompareExchange(&m_barrierState, BARRIER_STATE_SWITCHING, origBarrierState) == origBarrierState)
         {
+            // DEVLOG
+            DevHelpStep(HS_BARRIER);
             // No marking may start before the barrier is concurrent, so this is the place to select
             // incremental relocation candidates - before anything could be marked or recorded.
             SelectIncrementalRelocationCandidates();
@@ -1412,6 +1570,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
     // Ahead of the drain: this is the bulk of the roots in low latency mode, and getting them
     // in early is worth ~2x on the prep pause. Whatever is left when prep starts costs
     // EE-stopped time, and prep has to wait for us to get out of here as well.
+    // DEVLOG
+    DevHelpStep(HS_DEMOTED_REUSABLE);
     if (MarkDemotedInReusableConcurrent(deadline))
     {
         return true;
@@ -1419,6 +1579,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
 
     if (m_ccStackMarkState != CC_MARK_STATE_DONE)
     {
+        // DEVLOG
+        DevHelpStep(HS_OWN_STACK);
         MarkOwnStackOrDrainQueuesConcurrent(deadline);
     }
 
@@ -1428,6 +1590,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         return true;
     }
 
+    // DEVLOG
+    DevHelpStep(HS_DEMOTED_DRAIN);
     if (MarkDemotedAndDrainQueuesConcurrent(deadline))
     {
         return true;
@@ -1442,6 +1606,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
     {
         if (!m_concurrentHandlesDone)
         {
+            // DEVLOG
+            DevHelpStep(HS_HANDLES);
             if (MarkHandles(deadline))
             {
                 return true;
@@ -1455,6 +1621,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         if (!m_concurrentCardsDone)
         {
             _ASSERTE(m_condemnedGeneration != 2);
+            // DEVLOG
+            DevHelpStep(HS_CARDS);
             if (MarkThroughCardsConcurrent(deadline))
             {
                 return true;
@@ -1471,6 +1639,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
     {
         // drain what the handle and card scans have queued first, so that their closure
         // is marked while the EE still runs. If that does not finish, come back later.
+        // DEVLOG
+        DevHelpStep(HS_PRE_DRAIN);
         if (DrainMarkQueuesConcurrent(nullptr, deadline))
         {
             return true;
@@ -1483,6 +1653,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         }
 
         // only one thread will win and drive this stage, others may help.
+        // DEVLOG
+        DevHelpStep(HS_PREP);
         BlockingMarkForConcurrent();
     }
 
@@ -1499,16 +1671,22 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         if (!canTakeBigChunks)
         {
             // the cleaning still has to happen, we just may not be the one doing it
+            // DEVLOG
+            DevHelpStep(HS_CLEAN_SKIP);
             DrainMarkQueuesConcurrent(nullptr, deadline);
             return true;
         }
 
+        // DEVLOG
+        DevHelpStep(HS_CLEAN);
         if (CleanCardsConcurrent(deadline))
         {
             return true;
         }
 
         // the cleaning has marked what it could, which makes more primaries reachable
+        // DEVLOG
+        DevHelpStep(HS_CCDH);
         if (MarkDependentHandlesConcurrent(deadline))
         {
             return true;
@@ -1519,7 +1697,12 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
         // The pass count cannot change while we are counted as a helper. Late threads fail the exchange harmlessly.
         if (m_ccCleanPasses < SatoriUtil::ConcCleanPasses())
         {
-            Interlocked::CompareExchange(&m_concurrentCleaningState, CC_CLEAN_STATE_WAIT_FOR_HELPERS, CC_CLEAN_STATE_CLEANING);
+            if (Interlocked::CompareExchange(&m_concurrentCleaningState, CC_CLEAN_STATE_WAIT_FOR_HELPERS, CC_CLEAN_STATE_CLEANING) == CC_CLEAN_STATE_CLEANING)
+            {
+                // DEVLOG
+                DevHelpWait(m_ccCleanPasses);
+            }
+
             return true;
         }
 
@@ -1530,6 +1713,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum)
 
     // if queues are empty we see no more work.
     // whatever we skipped above is still work, even if not ours to do.
+    // DEVLOG
+    DevHelpStep(HS_FINAL_DRAIN);
     return DrainMarkQueuesConcurrent(nullptr, deadline) ||
         !m_concurrentHandlesDone ||
         !m_concurrentCardsDone;
@@ -1558,7 +1743,14 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
         Interlocked::Increment(&m_ccHelpersNum);
         if (m_concurrentCleaningState != CC_CLEAN_STATE_WAIT_FOR_HELPERS)
         {
+            // DEVLOG
+            bool devHelp = DevHelpEnter();
             moreWork = HelpOnceCoreInner(minQuantum);
+            // DEVLOG
+            if (devHelp)
+            {
+                DevHelpLeave();
+            }
         }
         Interlocked::Decrement(&m_ccHelpersNum);
     }
@@ -1583,7 +1775,11 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             // did not try to clean yet, tell new helpers to not enter.
             // there will be more work soon.
             moreWork = true;
-            Interlocked::CompareExchange(&m_concurrentCleaningState, CC_CLEAN_STATE_WAIT_FOR_HELPERS, CC_CLEAN_STATE_NOT_READY);
+            if (Interlocked::CompareExchange(&m_concurrentCleaningState, CC_CLEAN_STATE_WAIT_FOR_HELPERS, CC_CLEAN_STATE_NOT_READY) == CC_CLEAN_STATE_NOT_READY)
+            {
+                // DEVLOG
+                DevHelpWait(0);
+            }
         }
     }
 

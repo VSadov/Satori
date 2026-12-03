@@ -653,7 +653,51 @@ private:
         MK_EV_DH,
         // the second pass of concurrent cleaning starts (after the dependent handle rounds, see gcConcCleanPasses)
         MK_EV_RECLEAN,
+        // the waits for the helpers to leave start, before the first and the second pass of cleaning (see HandshakeDevProfile)
+        MK_EV_WAIT1,
+        MK_EV_WAIT2,
         MK_EVENTS
+    };
+
+    // DEVLOG: the steps of HelpOnceCoreInner, to tell where a helper spent its call
+    enum HelpDevStep
+    {
+        HS_ENTER,
+        HS_STACKS,
+        HS_SWEEP,
+        HS_BARRIER,
+        HS_DEMOTED_REUSABLE,
+        HS_OWN_STACK,
+        HS_DEMOTED_DRAIN,
+        HS_HANDLES,
+        HS_CARDS,
+        HS_PRE_DRAIN,
+        HS_PREP,
+        HS_CLEAN_SKIP,
+        HS_CLEAN,
+        HS_CCDH,
+        HS_FINAL_DRAIN,
+        HS_STEPS
+    };
+
+    // DEVLOG: a wait for the helpers to leave, before a pass of concurrent cleaning can start (see HelpOnceCore).
+    // It waits for the threads that are in HelpOnceCoreInner when it starts. The last of them to leave is described.
+    struct HandshakeDevProfile
+    {
+        // m_ccHelpersNum when the wait started, the helpers that left during the wait and how many of those were workers
+        int m_helpersAtWait;
+        volatile int m_left;
+        volatile int m_leftWorkers;
+        volatile int m_lock;
+        // the last helper to leave: when its call started and when it left (absolute ticks), whether it is a worker,
+        // the CPU time of its call (thread cycles, in GetTimeStamp ticks), the step it left from, and its longest step
+        int64_t m_lastIn;
+        int64_t m_lastOut;
+        int m_lastWorker;
+        int64_t m_lastCycles;
+        int m_lastStep;
+        int m_lastMaxStep;
+        int64_t m_lastMaxStepTicks;
     };
 
     // the ends of the stages of BlockingMark
@@ -775,6 +819,8 @@ private:
         int64_t m_snap[MK_STAGES][MK_SNAPS];
         // the longest scan of a single finalizable region
         volatile size_t m_finMaxRegion;
+        // the waits before the first and the second pass of concurrent cleaning
+        HandshakeDevProfile m_hs[2];
     };
 
     // DEVLOG: who freed the deferred handles (see FreeDeferredHandles)
@@ -995,6 +1041,13 @@ private:
     void DevMarkAdd(int counter, int64_t value);
     // a thread freed a chunk of deferred handles, from start (DevMarkTicks) to now
     void DevHandleFrees(int64_t start, size_t count);
+    // a helper call of HelpOnceCoreInner, for the waits before the passes of cleaning (see HandshakeDevProfile).
+    // DevHelpLeave is called while the thread is still counted as a helper, if DevHelpEnter returned true.
+    static bool DevHelpEnter();
+    static void DevHelpStep(int step);
+    void DevHelpLeave();
+    // a wait for the helpers to leave has started before the given pass of cleaning
+    void DevHelpWait(int pass);
     // MarkFn<false> that counts the secondaries that the dependent handle scans mark
     static void DevMarkFnDh(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags);
     static int IncrDevClassify(SatoriRegion* region, bool gen1);
