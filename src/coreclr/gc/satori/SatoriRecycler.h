@@ -443,8 +443,19 @@ private:
     template <bool recording>
     class RefRecorder;
 
+    // What a marking thread saw of a candidate: the references to it and, when counting (EXPERIMENT: gcIncrRelocMarkCounts),
+    // the objects in it that the thread marked and their bytes. An object is in one region, so the bytes fit 32 bits.
+    struct IncrMarkCounts
+    {
+        int32_t m_refs;
+        int32_t m_liveObjs;
+        int32_t m_liveBytes;
+    };
+
     // true from selection until planning. The marker records references to candidates while it is true.
     volatile bool m_incrRecording;
+    // EXPERIMENT: the marker also counts what it marks in the candidates. (see gcIncrRelocMarkCounts)
+    bool m_incrCountLive;
     bool m_isIncrementalRelocation;
     int m_incrSourceCount;
     int m_incrTargetCount;
@@ -488,6 +499,15 @@ private:
     // EXPERIMENT: decaying sums of recorded references and of objects in candidates, for the unbiased estimate (see gcIncrRelocSelect)
     double m_incrRefsSum;
     double m_incrObjsSum;
+    // EXPERIMENT: when marking counts what is alive in the candidates, planning prices them by that, and so the calibration
+    // is per counted unit. Selection prices by what the last sweep saw, scaled by how much of that marking found alive,
+    // which is learned from decaying sums of the counted and of the swept objects and bytes. (see gcIncrRelocMarkCounts)
+    double m_incrLiveObjsSum;
+    double m_incrSweptObjsSum;
+    double m_incrLiveBytesSum;
+    double m_incrSweptBytesSum;
+    double m_incrLiveObjsRatio;
+    double m_incrLiveBytesRatio;
     int m_incrRootsSamples;
     int m_incrRefsSamples;
     // when nothing fits the budget, we relocate only occasionally, to see if that changed.
@@ -636,6 +656,10 @@ private:
         // how many references to each candidate were recorded (with duplicates)
         // Marking threads add to these, the rest is not used while marking. Still, it does not share cache lines with the rest.
         volatile int64_t m_sourceRefs[INCR_MAX_REGIONS];
+        // EXPERIMENT: what marking counted in each candidate (see gcIncrRelocMarkCounts). Marking threads add to these too.
+        // Objects marked as roots are not counted, so these are a bit less than what is alive.
+        volatile int64_t m_sourceLiveObjs[INCR_MAX_REGIONS];
+        volatile int64_t m_sourceLiveBytes[INCR_MAX_REGIONS];
         DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) SatoriRegion* m_sources[INCR_MAX_REGIONS];
         SatoriRegion* m_targets[INCR_MAX_REGIONS];
         // what the candidates were when selected
@@ -715,6 +739,18 @@ private:
         int64_t m_copiedBytes;
         double m_measuredUs;
         double m_rootsUs;
+        // sources that went to a span that fits their occupancy, and the ones that needed the live pass (see gcIncrRelocSpanFit)
+        int m_spanFitHits;
+        int m_spanFitMisses;
+        // what marking counted in all candidates, and in the kept ones, with their occupancy as of the last sweep,
+        // and the ratios that selection used (see gcIncrRelocMarkCounts)
+        int64_t m_liveObjs;
+        int64_t m_liveBytes;
+        size_t m_selectedBytes;
+        int64_t m_keptLiveBytes;
+        size_t m_keptBytes;
+        double m_liveObjsRatio;
+        double m_liveBytesRatio;
         // regular relocation criteria, every GC
         size_t m_estimatedReclaim;
         size_t m_desiredReclaim;
@@ -920,7 +956,7 @@ private:
     void PublishRecordedRefs(SatoriWorkChunk*& chunk);
     void PushRecordedChunk(SatoriWorkChunk* chunk);
     bool RecordRelocationRefSlow(SatoriWorkChunk*& chunk, SatoriObject* entry);
-    void AddRecordedRefCounts(const int32_t* counts);
+    void AddRecordedRefCounts(const IncrMarkCounts* counts);
     void AbandonIncrementalRelocation();
     void FreeRecordedRefs();
     void UpdateRecordedRefsWorker();

@@ -807,9 +807,34 @@ public:
 
     // DOTNET_gcIncrRelocSelect (experimental)
     // 2 - selection takes candidates for twice the budget, planning keeps what fits.
-    static bool IsIncrRelocSelectOver()
+    // 4 - selection takes candidates for 4 times the budget.
+    // Returns how many times the budget selection takes candidates for.
+    static size_t IncrRelocSelectOver()
     {
-        return (GCConfig::GetIncrRelocSelect() & 2) != 0;
+        int64_t flags = GCConfig::GetIncrRelocSelect();
+        return (flags & 4) != 0 ? 4 : (flags & 2) != 0 ? 2 : 1;
+    }
+
+    // DOTNET_gcIncrRelocSpanFit (experimental)
+    // A source goes to an existing free span that fits its occupancy as of the last sweep, which is at least what is alive in it.
+    // Only when no such span is there, the source is walked to find what is alive, which may fit a smaller span or need a new region.
+    static bool IsIncrRelocSpanFit()
+    {
+        return GCConfig::GetIncrRelocSpanFit();
+    }
+
+    // DOTNET_gcIncrRelocMarkCounts (experimental)
+    // 1 - marking counts the objects and bytes it marks in the candidates, and planning prices the candidates by these.
+    static bool IsIncrRelocMarkCounts()
+    {
+        return (GCConfig::GetIncrRelocMarkCounts() & 1) != 0;
+    }
+
+    // DOTNET_gcIncrRelocMarkCounts (experimental)
+    // 2 - with 1, the counted objects and bytes are priced at 4 times the units.
+    static bool IsIncrRelocMarkCountsScaled()
+    {
+        return (GCConfig::GetIncrRelocMarkCounts() & 3) == 3;
     }
 
     // DOTNET_gcParallel

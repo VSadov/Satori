@@ -209,7 +209,8 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
             "budget=%.0f fixed=%.0f usPerKUnit=%.4f refsPerObj=%.2f unitsBudget=%zu "
             "sel=%d selG1=%d selGain=%.1f selUnits=%zu skipBudget=%d stop=%d probe=%d tgtFound=%d tgtSel=%d "
             "recRefs=%lld maxRefs=%zu abandon=%d unmov=%d dropBudget=%d notInQ=%d relocating=%d plannedUnits=%zu plannedGain=%.1f "
-            "predUs=%.0f measUs=%.0f rootsUs=%.0f empty=%d copied=%.1f selObjs=%zu selRefsEst=%.0f\n",
+            "predUs=%.0f measUs=%.0f rootsUs=%.0f empty=%d copied=%.1f selObjs=%zu selRefsEst=%.0f "
+            "fitHit=%d fitMiss=%d liveObjs=%lld liveMB=%.2f selMB=%.2f keptLiveMB=%.2f keptOccMB=%.2f rObjs=%.3f rBytes=%.3f\n",
             s.m_tMs, s.m_gcIndex, s.m_summarySources, s.m_summaryGen1Sources, s.m_mergedSources,
             s.m_eligibleGain / MB, s.m_gen2Space / MB, s.m_toleratedBacklog / MB, s.m_neededGain / MB,
             s.m_budgetUs, s.m_fixedUs, s.m_usPerUnit * 1000, s.m_refsPerObj, s.m_unitsBudget,
@@ -218,7 +219,9 @@ void SatoriRecycler::DevWriteGc(const IncrDevStats& s)
             (long long)s.m_recordedRefs, s.m_maxRecordedRefs, s.m_abandonReason, s.m_unmovable, s.m_droppedForBudget,
             s.m_notInQueue, s.m_relocating, s.m_plannedUnits, s.m_plannedGain / MB,
             s.m_predictedUs, s.m_measuredUs, s.m_rootsUs, s.m_emptyAtRelocation, s.m_copiedBytes / MB,
-            s.m_selectedObjs, s.m_selectedRefsEstimate);
+            s.m_selectedObjs, s.m_selectedRefsEstimate,
+            s.m_spanFitHits, s.m_spanFitMisses, (long long)s.m_liveObjs, s.m_liveBytes / MB, s.m_selectedBytes / MB,
+            s.m_keptLiveBytes / MB, s.m_keptBytes / MB, s.m_liveObjsRatio, s.m_liveBytesRatio);
     }
 
     if (s.m_generation == 2)
@@ -314,12 +317,14 @@ void ToggleWriteBarrier(int barrierState, bool eeSuspended)
 // needs updating after the candidates are relocated is recorded by the time marking is done.
 // The marking loops are instantiated with and without recording, so that a GC that does not record
 // does not pay for recording per reference. Without recording, this compiles to nothing.
+// EXPERIMENT: it can also count the objects that the thread marks in the candidates, and their bytes. (see gcIncrRelocMarkCounts)
 template <bool recording>
 class SatoriRecycler::RefRecorder
 {
 public:
     RefRecorder(SatoriRecycler* recycler) :
-        m_recycler(recycler), m_chunk(nullptr), m_enabled(recording && recycler->m_incrRecording)
+        m_recycler(recycler), m_chunk(nullptr), m_enabled(recording && recycler->m_incrRecording),
+        m_countLive(m_enabled && recycler->m_incrCountLive)
     {
         if (m_enabled)
         {
@@ -342,7 +347,8 @@ public:
 
     // Must be called for every reference, not just for the first visit of the child.
     // ref is the location of the reference and childRegion is the region of the referenced object.
-    FORCEINLINE void Record(SatoriObject** ref, SatoriRegion* childRegion)
+    // Returns the index of the candidate that the child is in, when counting what is marked in candidates, otherwise 0.
+    FORCEINLINE int Record(SatoriObject** ref, SatoriRegion* childRegion)
     {
         if (recording && m_enabled)
         {
@@ -355,7 +361,7 @@ public:
                     SatoriHeap::IsInHeap((size_t)ref))
                 {
                     _ASSERTE(((size_t)ref >> INCR_INDEX_SHIFT) == 0);
-                    m_counts[candidateIndex - 1]++;
+                    m_counts[candidateIndex - 1].m_refs++;
                     SatoriObject* entry = (SatoriObject*)((size_t)ref | ((size_t)candidateIndex << INCR_INDEX_SHIFT));
                     if (!m_chunk || !m_chunk->TryPush(entry))
                     {
@@ -363,16 +369,62 @@ public:
                         m_enabled = m_recycler->RecordRelocationRefSlow(m_chunk, entry);
                     }
                 }
+
+                return m_countLive ? candidateIndex : 0;
             }
         }
+
+        return 0;
+    }
+
+    // Marks a child that was not seen marked. candidateIndex is what Record returned for the reference to it.
+    // Returns false if another thread has marked the child since it was seen. That thread traces the child then.
+    // A child in a candidate is counted by the thread that marks it, so that what marking counts is what is alive.
+    // Telling who set the mark costs more than just setting it, when marking waits on memory, but candidates are a small part of the heap.
+    FORCEINLINE bool Mark(SatoriObject* child, int candidateIndex)
+    {
+        if (recording && candidateIndex != 0)
+        {
+            if (!child->TrySetMarkedAtomic())
+            {
+                return false;
+            }
+
+            m_counts[candidateIndex - 1].m_liveObjs++;
+            return true;
+        }
+
+        child->SetMarkedAtomic();
+        return true;
+    }
+
+    // Counts the bytes of a child that Mark counted. That reads the type of the child, so it is done when the type is likely in cache.
+    FORCEINLINE void CountLiveBytes(SatoriObject* child, int candidateIndex)
+    {
+        if (recording && candidateIndex != 0)
+        {
+            m_counts[candidateIndex - 1].m_liveBytes += (int32_t)child->Size();
+        }
+    }
+
+    // What Record returned for a child that this thread marked since. (for the bytes of a child that waited in a prefetch queue)
+    FORCEINLINE int CandidateIndexOf(SatoriObject* child)
+    {
+        if (recording && m_countLive && m_enabled)
+        {
+            return child->ContainingRegion()->RelocationCandidateIndex();
+        }
+
+        return 0;
     }
 
 private:
     SatoriRecycler* m_recycler;
     SatoriWorkChunk* m_chunk;
     bool m_enabled;
+    bool m_countLive;
     // only recording needs the counts. (and the object is zeroed when constructed, with MSVC /sdl)
-    int32_t m_counts[recording ? INCR_MAX_REGIONS : 1];
+    IncrMarkCounts m_counts[recording ? INCR_MAX_REGIONS : 1];
 };
 
 bool SatoriRecycler::Initialize(SatoriHeap* heap)
@@ -3016,6 +3068,8 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
 
     auto processChild = [&](SatoriObject* child)
     {
+        // EXPERIMENT: the type of the child is likely in cache now (see gcIncrRelocMarkCounts)
+        recorder.CountLiveBytes(child, recorder.CandidateIndexOf(child));
         if (child->RawGetMethodTable()->ContainsGCPointersOrCollectible())
         {
             pushToChunk(child);
@@ -3034,13 +3088,13 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
             SatoriRegion* childRegion = child->ContainingRegion();
 
             // this must happen for every reference, not just for the first visit of the child.
-            recorder.Record(ref, childRegion);
+            int candidateIndex = recorder.Record(ref, childRegion);
 
             if (!childRegion->MaybeEscapeTrackingAcquire())
             {
-                if (!child->IsMarkedOrOlderThan(condemnedGeneration))
+                if (!child->IsMarkedOrOlderThan(condemnedGeneration) &&
+                    recorder.Mark(child, candidateIndex))
                 {
-                    child->SetMarkedAtomic();
                     if (SatoriObject* oldest = childQueue.Push(child))
                     {
                         processChild(oldest);
@@ -3299,6 +3353,8 @@ void SatoriRecycler::DrainMarkQueuesCore(SatoriWorkChunk* srcChunk)
 
     auto processChild = [&](SatoriObject* child)
     {
+        // EXPERIMENT: the type of the child is likely in cache now (see gcIncrRelocMarkCounts)
+        recorder.CountLiveBytes(child, recorder.CandidateIndexOf(child));
         if (child->RawGetMethodTable()->ContainsGCPointersOrCollectible())
         {
             pushToChunk(child);
@@ -3315,11 +3371,11 @@ void SatoriRecycler::DrainMarkQueuesCore(SatoriWorkChunk* srcChunk)
         if (child && !child->IsExternal())
         {
             // this must happen for every reference, not just for the first visit of the child.
-            recorder.Record(ref, child->ContainingRegion());
+            int candidateIndex = recorder.Record(ref, child->ContainingRegion());
 
-            if (!child->IsMarkedOrOlderThan(condemnedGeneration))
+            if (!child->IsMarkedOrOlderThan(condemnedGeneration) &&
+                recorder.Mark(child, candidateIndex))
             {
-                child->SetMarkedAtomic();
                 if (SatoriObject* oldest = childQueue.Push(child))
                 {
                     processChild(oldest);
@@ -3890,13 +3946,15 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                                                 SatoriRegion* childRegion = child->ContainingRegion();
 
                                                 // this must happen for every reference, not just for the first visit of the child.
-                                                recorder.Record(ref, childRegion);
+                                                int candidateIndex = recorder.Record(ref, childRegion);
 
                                                 if (!childRegion->MaybeEscapeTrackingAcquire())
                                                 {
-                                                    if (!child->IsMarkedOrOlderThan(condemnedGeneration))
+                                                    if (!child->IsMarkedOrOlderThan(condemnedGeneration) &&
+                                                        recorder.Mark(child, candidateIndex))
                                                     {
-                                                        child->SetMarkedAtomic();
+                                                        // EXPERIMENT: the child is scanned from the chunk, not via a prefetch queue, so it is counted now
+                                                        recorder.CountLiveBytes(child, candidateIndex);
                                                         if (!dstChunk || !dstChunk->TryPush(child))
                                                         {
                                                             this->PushToMarkQueuesSlow(dstChunk, child);
@@ -4249,11 +4307,13 @@ void SatoriRecycler::CleanCardsCore()
                                                 !child->IsExternal())
                                             {
                                                 // this must happen for every reference, not just for the first visit of the child.
-                                                recorder.Record(ref, child->ContainingRegion());
+                                                int candidateIndex = recorder.Record(ref, child->ContainingRegion());
 
-                                                if (!child->IsMarkedOrOlderThan(condemnedGeneration))
+                                                if (!child->IsMarkedOrOlderThan(condemnedGeneration) &&
+                                                    recorder.Mark(child, candidateIndex))
                                                 {
-                                                    child->SetMarkedAtomic();
+                                                    // EXPERIMENT: the child is scanned from the chunk, not via a prefetch queue, so it is counted now
+                                                    recorder.CountLiveBytes(child, candidateIndex);
                                                     if (!dstChunk || !dstChunk->TryPush(child))
                                                     {
                                                         this->PushToMarkQueuesSlow(dstChunk, child);
@@ -5258,47 +5318,68 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
     // We would rather make this one a target of relocations.
     bool existingRegionOnly = relocationSource->GetMaxFreeBucket() >= SatoriUtil::BucketForAlloc(maxBytesToCopy);
 
+    SatoriRegion* relocationTarget = nullptr;
     if (m_isIncrementalRelocation)
     {
-        // The occupancy is from the last sweep and includes what has died since then.
-        // We know what is alive now, and that is what we need a target for.
         // We selected this region to be relocated, so we do not want to make it a target instead.
-        size_t objLimit = relocationSource->Start() + Satori::REGION_SIZE_GRANULARITY;
-        size_t liveBytes = 0;
-        SatoriObject* liveObj = relocationSource->FirstObject();
-        // DEVLOG
-        int64_t devLiveStart = DevTicks();
-        // This is the first pass over the live objects of a sparse region and it waits on their headers, like a sweep.
-        SatoriRegion::SweepPrefetcher livePrefetcher;
-        relocationSource->SweepPrefetchStart(livePrefetcher, liveObj);
-        do
+        existingRegionOnly = false;
+
+        // EXPERIMENT: The occupancy is from the last sweep, plus what was allocated since, so it is not less than what is alive.
+        // If an existing span fits that, we copy into it without sizing first. The copy gives back what it does not use.
+        // (see gcIncrRelocSpanFit)
+        if (SatoriUtil::IsIncrRelocSpanFit())
         {
-            liveObj = relocationSource->SkipUnmarked(liveObj);
-            if (liveObj->Start() >= objLimit)
+            size_t upperBound = max(maxBytesToCopy, (size_t)Satori::MIN_FREELIST_CAPACITY);
+            relocationTarget = TryGetRelocationTarget(upperBound, /*existingRegionOnly*/ true);
+            if (relocationTarget)
             {
-                break;
+                maxBytesToCopy = upperBound;
             }
 
-            relocationSource->SweepPrefetchAdvance(livePrefetcher, liveObj);
-            size_t size = liveObj->Size();
-            liveBytes += size;
-            liveObj = (SatoriObject*)(liveObj->Start() + size);
-        } while (liveObj->Start() < objLimit);
-
-        // DEVLOG
-        DevWork(INCR_DEV_PH_RELOCATE, INCR_DEV_W_LIVE, devLiveStart);
-
-        if (liveBytes == 0)
-        {
-            // nothing to copy and no live references to it to update.
             // DEVLOG
-            Interlocked::Increment(&m_incrDev.m_emptyAtRelocation);
-            FreeLogicallyEmptyRegion(relocationSource, /* hasMarks */ false);
-            return;
+            Interlocked::Increment(relocationTarget ? &m_incrDev.m_spanFitHits : &m_incrDev.m_spanFitMisses);
         }
 
-        maxBytesToCopy = max(liveBytes, (size_t)Satori::MIN_FREELIST_CAPACITY);
-        existingRegionOnly = false;
+        if (!relocationTarget)
+        {
+            // The occupancy includes what has died since the last sweep.
+            // We know what is alive now, and that is what we need a target for.
+            size_t objLimit = relocationSource->Start() + Satori::REGION_SIZE_GRANULARITY;
+            size_t liveBytes = 0;
+            SatoriObject* liveObj = relocationSource->FirstObject();
+            // DEVLOG
+            int64_t devLiveStart = DevTicks();
+            // This is the first pass over the live objects of a sparse region and it waits on their headers, like a sweep.
+            SatoriRegion::SweepPrefetcher livePrefetcher;
+            relocationSource->SweepPrefetchStart(livePrefetcher, liveObj);
+            do
+            {
+                liveObj = relocationSource->SkipUnmarked(liveObj);
+                if (liveObj->Start() >= objLimit)
+                {
+                    break;
+                }
+
+                relocationSource->SweepPrefetchAdvance(livePrefetcher, liveObj);
+                size_t size = liveObj->Size();
+                liveBytes += size;
+                liveObj = (SatoriObject*)(liveObj->Start() + size);
+            } while (liveObj->Start() < objLimit);
+
+            // DEVLOG
+            DevWork(INCR_DEV_PH_RELOCATE, INCR_DEV_W_LIVE, devLiveStart);
+
+            if (liveBytes == 0)
+            {
+                // nothing to copy and no live references to it to update.
+                // DEVLOG
+                Interlocked::Increment(&m_incrDev.m_emptyAtRelocation);
+                FreeLogicallyEmptyRegion(relocationSource, /* hasMarks */ false);
+                return;
+            }
+
+            maxBytesToCopy = max(liveBytes, (size_t)Satori::MIN_FREELIST_CAPACITY);
+        }
     }
 
     // In gen2 a source that no existing span fits as a whole is spread over existing spans
@@ -5307,7 +5388,11 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
         !m_isIncrementalRelocation &&
         !existingRegionOnly;
 
-    SatoriRegion* relocationTarget = TryGetRelocationTarget(maxBytesToCopy, existingRegionOnly || split);
+    if (!relocationTarget)
+    {
+        relocationTarget = TryGetRelocationTarget(maxBytesToCopy, existingRegionOnly || split);
+    }
+
     if (!relocationTarget && split && !RelocateRegionSplit(relocationSource, maxBytesToCopy))
     {
         // the objects of types with finalizers did not fit an existing span. All of the source goes to one region.
@@ -5457,6 +5542,12 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
     else
     {
         // relocationSource happened to be empty
+        // DEVLOG: incremental relocation finds that out here, when it copied without sizing first.
+        if (m_isIncrementalRelocation)
+        {
+            Interlocked::Increment(&m_incrDev.m_emptyAtRelocation);
+        }
+
         FreeLogicallyEmptyRegion(relocationSource, /* hasMarks */ false);
     }
 }

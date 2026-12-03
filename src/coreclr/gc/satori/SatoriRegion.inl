@@ -1094,6 +1094,18 @@ inline void SatoriRegion::SetMarkedAtomic(SatoriObject* o)
     Interlocked::OrUnordered(&m_bitmap[bitmapIndex], mask);
 }
 
+FORCEINLINE bool SatoriRegion::TrySetMarkedAtomic(SatoriObject* o)
+{
+    _ASSERTE(o->SameRegion(this));
+    _ASSERTE(!o->IsFree());
+
+    size_t word = o->Start();
+    size_t bitmapIndex = (word >> 9) & (SatoriRegion::BITMAP_LENGTH - 1);
+
+    // unordered, as in SetMarkedAtomic
+    return !Interlocked::BitTestAndSetUnordered(&m_bitmap[bitmapIndex], (word >> 3) & 63);
+}
+
 inline void SatoriRegion::ClearMarked(SatoriObject* o)
 {
     _ASSERTE(o->SameRegion(this));

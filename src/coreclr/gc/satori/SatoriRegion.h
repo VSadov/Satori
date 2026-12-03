@@ -557,6 +557,11 @@ private:
     // the mark is read with a volatile load and set with an interlocked operation. (see m_bitmap)
     bool IsMarkedAtomic(SatoriObject* o);
     void SetMarkedAtomic(SatoriObject* o);
+    // Sets the mark like SetMarkedAtomic. Returns true if this call set it, false if it was set already.
+    // When threads race to mark an object, only one of them wins and needs to trace it.
+    // Telling that costs more than SetMarkedAtomic when marking waits on memory (~3% of marking a large random graph),
+    // so this is only for where each object must be seen once.
+    bool TrySetMarkedAtomic(SatoriObject* o);
 
     bool IsPinnedLocal(SatoriObject* o);
     void SetPinnedLocal(SatoriObject* o);
