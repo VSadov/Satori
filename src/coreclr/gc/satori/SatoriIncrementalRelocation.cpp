@@ -1477,7 +1477,9 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
             size_t count = chunk->Count();
             for (size_t i = 0; i < count; i++)
             {
-                size_t ahead = (size_t)chunk->Item(min(i + 8, count - 1));
+                // two stages: a location is prefetched this far ahead, then a relocated child waits in
+                // updateQueue while its forwarding pointer is prefetched. Both are rarely in cache.
+                size_t ahead = (size_t)chunk->Item(min(i + 16, count - 1));
                 if (keep[ahead >> INCR_INDEX_SHIFT])
                 {
                     SatoriUtil::Prefetch((void*)(ahead & INCR_LOCATION_MASK));
@@ -1495,14 +1497,15 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
 
                 SatoriObject** ref = (SatoriObject**)(entry & INCR_LOCATION_MASK);
 
-                // someone else could be updating the same location
+                // someone else could be updating the same location, then both store the same new location.
                 SatoriObject* child = VolatileLoadWithoutBarrier(ref);
-                SatoriObject* newLocation;
-                if (child && child->IsRelocatedTo(&newLocation))
+                if (child && child->IsRelocated())
                 {
-                    VolatileStoreWithoutBarrier(ref, newLocation);
+                    updateQueue.Push(ref, child);
                 }
             }
+
+            updateQueue.Flush();
 
             chunk->SetNext(doneFirst);
             doneFirst = chunk;
