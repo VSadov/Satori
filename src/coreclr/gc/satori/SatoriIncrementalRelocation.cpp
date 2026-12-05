@@ -727,8 +727,9 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
             }
 
             select(cheapest);
-            // a probe may use a bit more than expected, but not much more.
-            unitsBudget = max(cheapestCost, INCR_UNITS_PER_OBJ * INCR_COUNTED_UNITS_FACTOR) * 2;
+            // a probe may use a bit more than expected, but not much more, and never less than the normal budget.
+            size_t probeBudget = max(cheapestCost, INCR_UNITS_PER_OBJ * INCR_COUNTED_UNITS_FACTOR) * 2;
+            unitsBudget = max(unitsBudget, probeBudget);
         }
     }
 
