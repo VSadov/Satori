@@ -681,47 +681,55 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
             INCR_COUNTED_UNITS_FACTOR);
     };
 
-    // sources, best first, as long as the budget allows and more is needed.
-    // Selection takes candidates for several times the budget, planning keeps what fits. (see INCR_SELECT_OVER)
-    size_t unitsLeft = unitsBudget * INCR_SELECT_OVER;
-    size_t selectedGain = 0;
-    for (int i = 0; i < sourceCount && selectedGain < neededGain; i++)
+    if (sourceCount > 0 && neededGain > 0 && budgetUs > 0)
     {
-        size_t cost = costOf(i);
-        if (cost > unitsLeft)
+        if (m_incrNoRoomCount < INCR_NO_ROOM_PROBE_INTERVAL)
         {
-            // maybe a cheaper one will fit
-            continue;
-        }
-
-        unitsLeft -= cost;
-        selectedGain += select(i);
-    }
-
-    // Nothing fits the budget, which could be the model being off, since it learns only from relocations.
-    // Once in a while relocate the cheapest candidate anyway, to see if that is still so.
-    // A budget of 0 means no added pause, thus no probes either.
-    if (m_incrSourceCount == 0 &&
-        sourceCount > 0 &&
-        neededGain > 0 &&
-        budgetUs > 0 &&
-        ++m_incrNoRoomCount % INCR_NO_ROOM_PROBE_INTERVAL == 0)
-    {
-        int cheapest = 0;
-        size_t cheapestCost = SIZE_MAX;
-        for (int i = 0; i < sourceCount; i++)
-        {
-            size_t cost = costOf(i);
-            if (cost < cheapestCost)
+            // sources, best first, as long as the budget allows and more is needed.
+            // Selection takes candidates for several times the budget, planning keeps what fits. (see INCR_SELECT_OVER)
+            size_t unitsLeft = unitsBudget * INCR_SELECT_OVER;
+            size_t selectedGain = 0;
+            for (int i = 0; i < sourceCount && selectedGain < neededGain; i++)
             {
-                cheapest = i;
-                cheapestCost = cost;
+                size_t cost = costOf(i);
+                if (cost > unitsLeft)
+                {
+                    // maybe a cheaper one will fit
+                    continue;
+                }
+
+                unitsLeft -= cost;
+                selectedGain += select(i);
+            }
+
+            if (m_incrSourceCount == 0)
+            {
+                m_incrNoRoomCount++;
             }
         }
 
-        select(cheapest);
-        // a probe may use a bit more than expected, but not much more.
-        unitsBudget = cheapestCost * 2;
+        // Nothing fit the budget (in selection or in planning), which could be the model being off,
+        // since it learns only from relocations. Once in a while relocate the cheapest candidate anyway,
+        // to see if that is still so. A budget of 0 means no added pause, thus no probes either.
+        if (m_incrNoRoomCount >= INCR_NO_ROOM_PROBE_INTERVAL)
+        {
+            m_incrNoRoomCount = 0;
+            int cheapest = 0;
+            size_t cheapestCost = SIZE_MAX;
+            for (int i = 0; i < sourceCount; i++)
+            {
+                size_t cost = costOf(i);
+                if (cost < cheapestCost)
+                {
+                    cheapest = i;
+                    cheapestCost = cost;
+                }
+            }
+
+            select(cheapest);
+            // a probe may use a bit more than expected, but not much more.
+            unitsBudget = max(cheapestCost, INCR_UNITS_PER_OBJ * INCR_COUNTED_UNITS_FACTOR) * 2;
+        }
     }
 
     // Recording is abandoned when there are far more references than the budget allows updating.
@@ -1084,6 +1092,7 @@ void SatoriRecycler::PlanIncrementalRelocation()
         order[i] = i;
     }
 
+    bool hadMovableCandidates = keepCount > 0;
     if (keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF > m_incrUnitsBudget)
     {
         // the most efficient first, so the least efficient are at the end
@@ -1153,6 +1162,13 @@ void SatoriRecycler::PlanIncrementalRelocation()
     }
     else
     {
+        // Selected candidates were all dropped because of cost (or reference abandonment).
+        // Advance the no-room probe counter so over-selection cannot suppress probing indefinitely.
+        if (reason == INCR_ABANDON_REFS || (reason == 0 && hadMovableCandidates && keepCount == 0))
+        {
+            m_incrNoRoomCount++;
+        }
+
         FreeRecordedRefs();
     }
 
@@ -1164,6 +1180,7 @@ void SatoriRecycler::PlanIncrementalRelocation()
 // Learns from what incremental relocation actually cost. Called when it is done.
 void SatoriRecycler::CalibrateIncrementalRelocation()
 {
+    m_incrNoRoomCount = 0;
     double usPerTick = 1000000.0 / (double)minipal_hires_tick_frequency();
     double measuredUs = (double)m_incrMeasuredTicks * usPerTick;
     double rootsUs = (double)(m_incrRootsDoneTicks - m_incrRootsStartTicks) * usPerTick;
