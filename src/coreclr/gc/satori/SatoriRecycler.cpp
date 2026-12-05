@@ -1318,6 +1318,30 @@ public:
         m_recycler->PushToMarkQueuesSlow(m_WorkChunk, o);
     }
 
+    void MarkAndPush(SatoriObject* o, SatoriRegion* region)
+    {
+        _ASSERTE(o->Size() > 0);
+        if (!o->IsMarkedAtomic())
+        {
+            uint16_t candidateIndex = region->RelocationCandidateIndex();
+            if (candidateIndex != 0)
+            {
+                if (!o->TrySetMarkedAtomic())
+                {
+                    return;
+                }
+
+                m_recycler->CountDirectCandidateMark(candidateIndex, o);
+            }
+            else
+            {
+                o->SetMarkedAtomic();
+            }
+
+            PushToMarkQueues(o);
+        }
+    }
+
 private:
     int m_condemnedGeneration;
     SatoriWorkChunk* m_WorkChunk;
@@ -2334,10 +2358,11 @@ void SatoriRecycler::MarkFn(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t f
     }
 #endif
 
+    SatoriRegion* containingRegion;
     if (flags & GC_CALL_INTERIOR)
     {
         // byrefs may point to stack, use checked here
-        SatoriRegion* containingRegion = markContext->m_heap->RegionForAddressChecked(location);
+        containingRegion = markContext->m_heap->RegionForAddressChecked(location);
         if (!containingRegion ||
             (isConservative && (containingRegion->Generation() < 0)))
         {
@@ -2350,22 +2375,23 @@ void SatoriRecycler::MarkFn(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t f
             return;
         }
     }
-    else if (o->IsExternal())
+    else
     {
-        return;
+        if (o->IsExternal())
+        {
+            return;
+        }
+
+        containingRegion = o->ContainingRegion();
     }
 
-    if (o->ContainingRegion()->Generation() <= markContext->m_condemnedGeneration)
+    if (containingRegion->Generation() <= markContext->m_condemnedGeneration)
     {
-        if (!o->IsMarkedAtomic())
-        {
-            o->SetMarkedAtomic();
-            markContext->PushToMarkQueues(o);
-        }
+        markContext->MarkAndPush(o, containingRegion);
 
         if (flags & GC_CALL_PINNED)
         {
-            o->ContainingRegion()->SetPinnedByMark();
+            containingRegion->SetPinnedByMark();
         }
     }
 };
@@ -2500,15 +2526,11 @@ void SatoriRecycler::MarkFnConcurrent(PTR_PTR_Object ppObject, ScanContext* sc, 
     // no need for fences here. a published obj cannot become gen2 concurrently. 
     if (containingRegion->Generation() <= markContext->m_condemnedGeneration)
     {
-        if (!o->IsMarkedAtomic())
-        {
-            o->SetMarkedAtomic();
-            markContext->PushToMarkQueues(o);
-        }
+        markContext->MarkAndPush(o, containingRegion);
 
         if (flags & GC_CALL_PINNED)
         {
-            o->ContainingRegion()->SetPinnedByMark();
+            containingRegion->SetPinnedByMark();
         }
     }
 };
@@ -2854,17 +2876,17 @@ void SatoriRecycler::MarkAllStacksFinalizationAndDemotedRoots()
             [&](SatoriObject** ppObject)
             {
                 SatoriObject* o = *ppObject;
+                SatoriRegion* region = o->ContainingRegion();
 
                 // can't mark in regions which are tracking escapes, bitmap is in use
-                if (!isBlockingPhase && o->ContainingRegion()->MaybeEscapeTrackingAcquire())
+                if (!isBlockingPhase && region->MaybeEscapeTrackingAcquire())
                 {
                     return;
                 }
 
-                if (!o->IsMarkedOrOlderThan(markContext.m_condemnedGeneration))
+                if (region->Generation() <= markContext.m_condemnedGeneration)
                 {
-                    o->SetMarkedAtomic();
-                    markContext.PushToMarkQueues(o);
+                    markContext.MarkAndPush(o, region);
                 }
             }
         );
@@ -4591,6 +4613,12 @@ void SatoriRecycler::MarkDhSecondaryConcurrent(PTR_PTR_Object ppPrimary, PTR_PTR
         !o->IsMarkedAtomic() &&
         o->TrySetMarkedAtomic())
     {
+        uint16_t candidateIndex = region->RelocationCandidateIndex();
+        if (candidateIndex != 0)
+        {
+            markContext->m_recycler->CountDirectCandidateMark(candidateIndex, o);
+        }
+
         markContext->PushToMarkQueues(o);
         markContext->m_marked++;
     }
@@ -4846,6 +4874,7 @@ void SatoriRecycler::ScanFinalizableRegions(SatoriShardedRegionQueue* queue, Mar
         do
         {
             _ASSERTE(region->Generation() <= m_condemnedGeneration);
+            uint16_t candidateIndex = region->RelocationCandidateIndex();
             bool hasCF = region->PendFinalizables(
                 [&](SatoriObject* finalizable)
                 {
@@ -4853,6 +4882,11 @@ void SatoriRecycler::ScanFinalizableRegions(SatoriShardedRegionQueue* queue, Mar
                     // and no other marking is happening.
                     // No need for this to be atomic.
                     finalizable->SetMarked();
+                    if (candidateIndex != 0)
+                    {
+                        CountDirectCandidateMark(candidateIndex, finalizable);
+                    }
+
                     markContext->PushToMarkQueues(finalizable);
                 },
                 m_condemnedGeneration

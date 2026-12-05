@@ -921,6 +921,17 @@ void SatoriRecycler::AddRecordedRefCounts(const IncrMarkCounts* counts)
     }
 }
 
+void SatoriRecycler::CountDirectCandidateMark(uint16_t candidateIndex, SatoriObject* o)
+{
+    _ASSERTE(candidateIndex >= 1 && candidateIndex <= INCR_MAX_REGIONS);
+    if (m_incrRecording)
+    {
+        IncrCandidates& candidates = *m_incrCandidates;
+        Interlocked::ExchangeAdd64(&candidates.m_sourceLiveObjs[candidateIndex - 1], (int64_t)1);
+        Interlocked::ExchangeAdd64(&candidates.m_sourceLiveBytes[candidateIndex - 1], (int64_t)o->Size());
+    }
+}
+
 void SatoriRecycler::FreeRecordedRefs()
 {
     if (m_incrSpill)

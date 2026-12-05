@@ -597,8 +597,7 @@ private:
         // how many references to each candidate were recorded (with duplicates)
         // Marking threads add to these, the rest is not used while marking. Still, it does not share cache lines with the rest.
         volatile int64_t m_sourceRefs[INCR_MAX_REGIONS];
-        // what marking counted in each candidate. Marking threads add to these too.
-        // Objects marked as roots are not counted, so these are a bit less than what is alive.
+        // what marking counted alive in each candidate. Marking threads add to these too.
         volatile int64_t m_sourceLiveObjs[INCR_MAX_REGIONS];
         volatile int64_t m_sourceLiveBytes[INCR_MAX_REGIONS];
         DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) SatoriRegion* m_sources[INCR_MAX_REGIONS];
@@ -796,6 +795,7 @@ private:
     void PushRecordedChunk(SatoriWorkChunk* chunk);
     bool RecordRelocationRefSlow(SatoriWorkChunk*& chunk, SatoriObject* entry);
     void AddRecordedRefCounts(const IncrMarkCounts* counts);
+    void CountDirectCandidateMark(uint16_t candidateIndex, SatoriObject* o);
     void AbandonIncrementalRelocation();
     void FreeRecordedRefs();
     void UpdateRecordedRefsWorker();
