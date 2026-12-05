@@ -4446,6 +4446,8 @@ bool SatoriRecycler::MarkHandles(int64_t deadline)
 // A secondary can make more primaries reachable, so the handles are scanned in rounds while a round finds something to mark,
 // up to CC_DH_ROUNDS. A round starts once what is marked so far is drained, and ends when all its partitions are scanned.
 // The blocking phase scans dependent handles as before. This only leaves less for it to mark.
+// The rounds do not invite helpers. Partitions are often tiny, and a helper that joins keeps spinning until the concurrent
+// phase ends (see ConcurrentWorkerFn). A round that marks a lot still invites when it publishes full work chunks.
 // Returns true if there is more work.
 bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
 {
@@ -4482,7 +4484,6 @@ bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
     MarkContext c = MarkContext(this);
     sc._unused1 = &c;
 
-    bool askedForHelp = false;
     while (true)
     {
         // a stale thread may claim a partition of a later round here, which is fine, the claim is all that is needed to scan it
@@ -4496,9 +4497,6 @@ bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
         {
             continue;
         }
-
-        // there is work for us, so maybe there is more
-        MaybeAskForHelpOnce(askedForHelp);
 
         size_t marked = c.m_marked;
         sc.thread_number = p;
