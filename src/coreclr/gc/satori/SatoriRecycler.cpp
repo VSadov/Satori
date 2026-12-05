@@ -3193,8 +3193,10 @@ void SatoriRecycler::MarkFnConcurrent(PTR_PTR_Object ppObject, ScanContext* sc, 
         }
 
         containingRegion = o->ContainingRegion();
-        // can't mark in regions which are tracking escapes, bitmap is in use
-        if (containingRegion->MaybeEscapeTrackingAcquire())
+        // can't mark in regions which are tracking escapes, bitmap is in use.
+        // unless it is a gen0 reuse candidate that we can take and switch to gen1.
+        if (containingRegion->MaybeEscapeTrackingAcquire() &&
+            !markContext->m_recycler->TryTakeGen0CandidateForMarking(containingRegion))
         {
             return;
         }
@@ -3465,6 +3467,72 @@ void SatoriRecycler::MarkDemotedInReusable(SatoriRegion* curRegion, MarkContext*
     }
 }
 
+// Concurrent marking cannot mark in a gen0 reuse candidate, since an allocator that takes the region uses its bitmap
+// for escape tracking. A reference into the region is then left for the blocking stage, as a dirty card or a root that
+// it visits again, and so is everything that is reachable only through the region, which can be a lot. For example,
+// the region may have the few objects of a thread that hold all the data that the thread works with.
+// If the region is still in a reusable queue though, taking it out makes it ours, same as when the concurrent filter
+// pops it (see MarkDemotedInReusable), so we switch it to gen1, which we can mark in, and put it back.
+// The queue lock publishes the new level to whoever takes the region next.
+// We synchronize with prep, which swaps the queues, the same way as the filter does (see MarkDemotedInReusableConcurrent):
+//  - before prep, the region goes where the filter puts what it has filtered. Prep waits for us before the swap.
+//  - while prep suspends EE and marks stacks, we stay out.
+//  - after that, the region goes to the queue that prep has swapped in. The other one is only drained from then on.
+// The blocking stage drains the queues only after EE is suspended and the workers have left, so not while we are here.
+// Returns true if the region can be marked in now.
+bool SatoriRecycler::TryTakeGen0CandidateForMarking(SatoriRegion* region)
+{
+    _ASSERTE(!IsBlockingPhase());
+
+    // check before touching the counter. While prep is underway, it spins until the counter is 0.
+    int state = m_ccStackMarkState;
+    if (VolatileLoadWithoutBarrier((uint8_t*)&region->ReusableFor()) != (uint8_t)SatoriRegion::ReuseLevel::Gen0 ||
+        (state != CC_MARK_STATE_NONE && state != CC_MARK_STATE_DONE))
+    {
+        return false;
+    }
+
+    bool canMark = false;
+    Interlocked::Increment(&m_reusableFilterThreadsNum);
+
+    // Paired with prep: it publishes the state, then reads this count. Both sides fence between their write
+    // and their read, so if prep sees 0 here, we see a state != NONE.
+    // Acquire, so that once the stacks are marked, we see the swapped queues.
+    state = VolatileLoad((int*)&m_ccStackMarkState);
+    if ((state == CC_MARK_STATE_NONE || state == CC_MARK_STATE_DONE) &&
+        // the queue checks under its lock that it still has the region. Otherwise an allocator or the filter has taken it.
+        (m_reusableRegions->TryRemove(region) || m_reusableRegionsAlternate->TryRemove(region)))
+    {
+        // another thread may have switched it already, after our check and before we took it out
+        if (region->ReusableFor() == SatoriRegion::ReuseLevel::Gen0)
+        {
+            VolatileStore(&region->ReusableFor(), SatoriRegion::ReuseLevel::Gen1);
+        }
+
+        // the region goes where the filtered ones go, so filter it now
+        MarkContext markContext(this);
+        MarkDemotedInReusable(region, &markContext);
+        if (markContext.m_WorkChunk != nullptr)
+        {
+            m_workList->Push(markContext.m_WorkChunk);
+        }
+
+        // the region may also have stale escape marks. Check while it is still ours.
+        canMark = !region->MaybeEscapeTrackingAcquire();
+
+        // To the tail, so that allocators take the regions that are still gen0 candidates first.
+        // NB: large allocations look for free space in the top bucket only at the tails of the shards
+        //     (see TryGetReusableForLarge). If this region has none there, its shard hides the regions behind it,
+        //     and when no shard offers one, a large allocation falls back to the slower general lookup.
+        //     We think that is acceptable. We are marking, so a GC is near anyway.
+        SatoriShardedRegionQueue* queue = state == CC_MARK_STATE_NONE ? m_reusableRegionsAlternate : m_reusableRegions;
+        queue->Enqueue(region);
+    }
+
+    Interlocked::Decrement(&m_reusableFilterThreadsNum);
+    return canMark;
+}
+
 void SatoriRecycler::MarkAllStacksFinalizationAndDemotedRoots()
 {
     // mark roots for all stacks
@@ -3650,7 +3718,8 @@ bool SatoriRecycler::DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, in
             // this must happen for every reference, not just for the first visit of the child.
             int candidateIndex = recorder.Record(ref, childRegion);
 
-            if (!childRegion->MaybeEscapeTrackingAcquire())
+            if (!childRegion->MaybeEscapeTrackingAcquire() ||
+                this->TryTakeGen0CandidateForMarking(childRegion))
             {
                 if (!child->IsMarkedOrOlderThan(condemnedGeneration) &&
                     recorder.Mark(child, candidateIndex))
@@ -4274,7 +4343,8 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
                                         if (child && !child->SameRegion(region) && !child->IsExternal())
                                         {
                                             SatoriRegion* childRegion = child->ContainingRegion();
-                                            if (!childRegion->MaybeEscapeTrackingAcquire())
+                                            if (!childRegion->MaybeEscapeTrackingAcquire() ||
+                                                this->TryTakeGen0CandidateForMarking(childRegion))
                                             {
                                                 if (!child->IsMarkedOrOlderThan(1))
                                                 {
@@ -4555,7 +4625,8 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                                                 // this must happen for every reference, not just for the first visit of the child.
                                                 int candidateIndex = recorder.Record(ref, childRegion);
 
-                                                if (!childRegion->MaybeEscapeTrackingAcquire())
+                                                if (!childRegion->MaybeEscapeTrackingAcquire() ||
+                                                    this->TryTakeGen0CandidateForMarking(childRegion))
                                                 {
                                                     if (!child->IsMarkedOrOlderThan(condemnedGeneration) &&
                                                         recorder.Mark(child, candidateIndex))
@@ -7396,7 +7467,8 @@ void SatoriRecycler::KeepRegion(SatoriRegion* curRegion)
 
 #else
             // TUNING: heuristic for gen0
-            //         the cost here is inability to trace concurrently at all.
+            //         the cost here is inability to trace concurrently, until concurrent marking
+            //         takes the region and switches it to gen1 (see TryTakeGen0CandidateForMarking).
             curRegion->ReusableFor() = curRegion->Occupancy() < (Satori::MAX_ESCAPE_SIZE / 4)?
                                             SatoriRegion::ReuseLevel::Gen0 :
                                             SatoriRegion::ReuseLevel::Gen1;

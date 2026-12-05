@@ -321,8 +321,8 @@ private:
 #endif
     };
 
-    // threads filtering m_reusableRegions concurrently. prep waits for these to leave
-    // before it may swap the queues.
+    // threads filtering m_reusableRegions or taking gen0 candidates out of the reusable queues concurrently
+    // (see TryTakeGen0CandidateForMarking). prep waits for these to leave before it may swap the queues.
     volatile int m_reusableFilterThreadsNum;
 
     volatile int m_ccHelpersNum;
@@ -1104,6 +1104,7 @@ private:
     bool MarkThroughCardsConcurrent(int64_t deadline);
     void MarkDemoted(SatoriRegion* curRegion, MarkContext* markContext);
     void MarkDemotedInReusable(SatoriRegion* curRegion, MarkContext* markContext);
+    bool TryTakeGen0CandidateForMarking(SatoriRegion* region);
     void MarkAllStacksFinalizationAndDemotedRoots();
 
     void PushToMarkQueuesSlow(SatoriWorkChunk*& currentWorkChunk, SatoriObject* o);
