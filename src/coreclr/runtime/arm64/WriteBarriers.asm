@@ -470,11 +470,11 @@ RhpCheckedEntryLocal
     ALTERNATE_ENTRY RhpCheckedEntry
         lsr     x17, x15, #30                   ;; src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, JustAssign                 ;; null or external (immutable) object
+        cbz     x12, Assign                     ;; null or external (immutable) object
 #else
 RhpCheckedEntryLocal
     ALTERNATE_ENTRY RhpCheckedEntry
-        cbz     x15, JustAssign                 ;; assigning null
+        cbz     x15, Assign                     ;; assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  ;; source region
         ldr     x12, [x16]                      ;; region tag
@@ -494,10 +494,16 @@ RhpCheckedEntryLocal
         lsr     x17, x17, x12
         tbnz    x17, #0, RecordEscape           ;; target is exposed. record an escape.
 
-    ;; UNORDERED! src is external/null, or the assignment is completely threadlocal
+    ;; UNORDERED! the assignment is completely threadlocal
 JustAssign
-    ALTERNATE_ENTRY RhpAssignRefAVLocationNotHeap
         str      x15, [x14], #8
+        ret      lr
+
+    ;; src is external/null, no cards needed
+Assign
+    ALTERNATE_ENTRY RhpAssignRefAVLocationNotHeap
+        stlr     x15, [x14]
+        add      x14, x14, #8
         ret      lr
 
 AssignAndMarkCards
