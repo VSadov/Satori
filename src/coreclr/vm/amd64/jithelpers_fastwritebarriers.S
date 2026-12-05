@@ -461,28 +461,23 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_CheckedEntry
 
         // The barrier state may become concurrent while EE runs, thus this barrier reads it.
         // This must be done after the assignment (in program order).
+        // State 2 uses SATORI_DYNAMIC2, so only states 0 and 1 are possible here.
 PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_Patch_Label_WriteWatchTable
         movabs  rcx, 0xF0F0F0F0F0F0F0F0 // the address of the barrier state (g_write_watch_table)
         mov     r11, [rcx]
+        test    r11, r11
+        jnz     LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
 
-    // if src and dst are in the same region, cards are needed only while concurrent
+    // if src and dst are in the same region, cards are not needed
         xor     rsi, rdi
         shr     rsi, 21
         jnz     LOCAL_LABEL(CrossRegion_SATORI_DYNAMIC)
-        cmp     r11, 1
-        je      LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
         ret
 
     LOCAL_LABEL(CrossRegion_SATORI_DYNAMIC):
-    // if state == 2 we do not set or dirty cards.
-        cmp     r11, 2
-        je      LOCAL_LABEL(Exit_SATORI_DYNAMIC)
-
-    // dst is in another region - cards are needed if src is ephemeral (gen < 2), or while concurrent
+    // dst is in another region - cards are needed if src is ephemeral (gen < 2)
         cmp     dword ptr [rdx + 16], 2
         jl      LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
-        test    r11, r11
-        jnz     LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
     LOCAL_LABEL(Exit_SATORI_DYNAMIC):
         ret
 

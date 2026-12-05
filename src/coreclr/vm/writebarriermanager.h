@@ -71,6 +71,9 @@ private:
 
 #ifdef FEATURE_SATORI_GC
     int    UpdateSatoriBarrierValues();
+#if !defined(WRITE_BARRIER_VARS_INLINE)
+    void   PublishSatoriBarrierState();
+#endif
 #endif // FEATURE_SATORI_GC
 
 
@@ -93,10 +96,14 @@ private:
     PBYTE   m_pRegionShrSrc;                //         |          |     | WRITE_WATCH | RETION
 
 #ifdef FEATURE_SATORI_GC
-    // Satori patches the page map (m_pCardTableImmediate, SATORI2 does not use it), the address of the barrier state
-    // (m_pWriteWatchTableImmediate, only the DYNAMIC barriers read the state) and the page byte map in the barrier
+    // Satori patches the page map (m_pCardTableImmediate, SATORI2 does not use it), the barrier state
+    // (m_pWriteWatchTableImmediate: the address of g_write_watch_table when inlined, or the state word itself
+    // in JIT_WriteBarrier_Table on ARM64, written via m_pSatoriBarrierStateRW) and the page byte map in the barrier
     // (m_pCardBundleTableImmediate) and in JIT_CheckedWriteBarrier, which is never replaced.
     PBYTE   m_pCheckedCardBundleTableImmediate;
+#if !defined(WRITE_BARRIER_VARS_INLINE)
+    UINT64* m_pSatoriBarrierStateRW;
+#endif
 #endif // FEATURE_SATORI_GC
 
 #if defined(TARGET_ARM64)

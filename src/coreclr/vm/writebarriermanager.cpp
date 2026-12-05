@@ -216,6 +216,9 @@ WriteBarrierManager g_WriteBarrierManager;
 
 WriteBarrierManager::WriteBarrierManager() :
     m_currentWriteBarrier(WRITE_BARRIER_UNINITIALIZED)
+#if defined(FEATURE_SATORI_GC) && !defined(WRITE_BARRIER_VARS_INLINE)
+    , m_pSatoriBarrierStateRW(nullptr)
+#endif
 {
     LIMITED_METHOD_CONTRACT;
 }
@@ -501,6 +504,18 @@ void WriteBarrierManager::Initialize()
 #ifdef FEATURE_SATORI_GC
     // JIT_CheckedWriteBarrier reads the page byte map from the same literal pool.
     m_pCheckedCardBundleTableImmediate = m_pCardBundleTableImmediate;
+
+    // The barrier state slot in JIT_WriteBarrier_Table must be naturally aligned for atomic reads and writes.
+    _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(m_pWriteWatchTableImmediate) & 0x7) == 0);
+    if (IsWriteBarrierCopyEnabled())
+    {
+#if defined(HOST_APPLE) && defined(HOST_ARM64)
+        m_pSatoriBarrierStateRW = reinterpret_cast<UINT64*>(m_pWriteWatchTableImmediate);
+#else
+        m_pSatoriBarrierStateRW = static_cast<UINT64*>(
+            ExecutableAllocator::Instance()->MapRW(m_pWriteWatchTableImmediate, sizeof(UINT64), ExecutableAllocator::DoNotAddToCache));
+#endif
+    }
 #endif // FEATURE_SATORI_GC
 
 #endif // !WRITE_BARRIER_VARS_INLINE
@@ -797,14 +812,38 @@ int WriteBarrierManager::UpdateWriteWatchAndCardTableLocations(bool isRuntimeSus
 }
 
 #ifdef FEATURE_SATORI_GC
-// Patches the values embedded in the barrier that was just copied into the JIT_WriteBarrier buffer and in
-// JIT_CheckedWriteBarrier. They do not change after the write barrier is initialized: the page byte map
-// (g_card_bundle_table), the page map (g_card_table) and the address of the barrier state (g_write_watch_table).
-// The barrier state itself changes at runtime, so the DYNAMIC barriers read it through its address.
+#if !defined(WRITE_BARRIER_VARS_INLINE)
+// Publishes the current Satori barrier state directly into the aligned state word in JIT_WriteBarrier_Table,
+// so the ARM64 DYNAMIC barriers can read the state with a single literal load without instruction patching.
+void WriteBarrierManager::PublishSatoriBarrierState()
+{
+    _ASSERTE_ALL_BUILDS(m_pSatoriBarrierStateRW != nullptr);
+    UINT64 state = static_cast<UINT64>(reinterpret_cast<size_t>(g_write_watch_table));
+    if (*reinterpret_cast<UINT64*>(m_pWriteWatchTableImmediate) != state)
+    {
+#if defined(HOST_APPLE) && defined(HOST_ARM64)
+        PAL_JitWriteProtect(true);
+        VolatileStoreWithoutBarrier(m_pSatoriBarrierStateRW, state);
+        PAL_JitWriteProtect(false);
+#else
+        VolatileStoreWithoutBarrier(m_pSatoriBarrierStateRW, state);
+#endif
+    }
+}
+#endif // !WRITE_BARRIER_VARS_INLINE
+
+// Patches the values used by the barrier that was just copied into the JIT_WriteBarrier buffer and by
+// JIT_CheckedWriteBarrier. The page byte map (g_card_bundle_table) and the page map (g_card_table) do not
+// change after initialization. When values are inlined in code, the DYNAMIC barriers embed the address of
+// g_write_watch_table; otherwise JIT_WriteBarrier_Table holds the barrier state word directly.
 // The other barriers do not read the state, it is stable while they are in use. SATORI2 does not use the page map.
 int WriteBarrierManager::UpdateSatoriBarrierValues()
 {
     int stompWBCompleteActions = SWB_PASS;
+
+    // State 2 (skipping cards) uses SATORI_DYNAMIC2 or SATORI2, never SATORI_DYNAMIC.
+    _ASSERTE(m_currentWriteBarrier != WRITE_BARRIER_SATORI_DYNAMIC ||
+             (size_t)g_write_watch_table != SATORI_BARRIER_STATE_SKIPPING_CARDS);
 
     stompWBCompleteActions |= updateVariable<UINT64>(m_pCheckedCardBundleTableImmediate, (size_t)g_card_bundle_table);
 #if defined(FEATURE_SATORI_EXTERNAL_OBJECTS) || !defined(WRITE_BARRIER_VARS_INLINE)
@@ -830,7 +869,7 @@ int WriteBarrierManager::UpdateSatoriBarrierValues()
     }
 #else
     stompWBCompleteActions |= updateVariable<UINT64>(m_pCardTableImmediate, (size_t)g_card_table);
-    stompWBCompleteActions |= updateVariable<UINT64>(m_pWriteWatchTableImmediate, (size_t)&g_write_watch_table);
+    PublishSatoriBarrierState();
 #endif // WRITE_BARRIER_VARS_INLINE
 
     return stompWBCompleteActions;
@@ -886,6 +925,10 @@ int WriteBarrierManager::SwitchToWriteWatchBarrier(bool isRuntimeSuspended)
                 // SATORI and SATORI2 would miss the change
                 _ASSERTE(m_currentWriteBarrier == WRITE_BARRIER_SATORI_DYNAMIC ||
                          m_currentWriteBarrier == WRITE_BARRIER_SATORI_DYNAMIC2);
+#if !defined(WRITE_BARRIER_VARS_INLINE)
+                // Publish into JIT_WriteBarrier_Table before the caller's process-wide fence.
+                PublishSatoriBarrierState();
+#endif
                 return SWB_PASS;
             }
 
@@ -897,6 +940,9 @@ int WriteBarrierManager::SwitchToWriteWatchBarrier(bool isRuntimeSuspended)
 
             if (newWriteBarrierType == m_currentWriteBarrier)
             {
+#if !defined(WRITE_BARRIER_VARS_INLINE)
+                PublishSatoriBarrierState();
+#endif
                 return SWB_PASS;
             }
             break;
@@ -970,6 +1016,9 @@ int WriteBarrierManager::SwitchToNonWriteWatchBarrier(bool isRuntimeSuspended)
 
             if (newWriteBarrierType == m_currentWriteBarrier)
             {
+#if !defined(WRITE_BARRIER_VARS_INLINE)
+                PublishSatoriBarrierState();
+#endif
                 return SWB_PASS;
             }
             break;

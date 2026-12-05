@@ -579,9 +579,9 @@ WRITE_BARRIER_END JIT_WriteBarrier
 //
 // Patchable literal pool
 //
-// The Satori barriers use only the values that do not change after the GC initializes the write barrier:
-// the page map (g_card_table), the page byte map (g_card_bundle_table) and the address of g_write_watch_table,
-// which holds the barrier state.
+// The Satori barriers use the page map (g_card_table) and the page byte map (g_card_bundle_table),
+// which do not change after the GC initializes the write barrier, and the barrier state word
+// (wbs_sw_ww_table), which WriteBarrierManager updates directly when the state changes.
 //
     .balign 64  // Align to power of two at least as big as patchable literal pool so that it fits optimally in cache line
 WRITE_BARRIER_ENTRY JIT_WriteBarrier_Table
@@ -636,10 +636,9 @@ LEAF_END JIT_PatchedCodeLast, _TEXT
 //                                         Used only when concurrent GC is disabled.
 // - JIT_WriteBarrier_SATORI_CONCURRENT  - while the GC marks concurrently and the next GC is not a full GC.
 // - JIT_WriteBarrier_SATORI_CONCURRENT2 - while the GC marks concurrently and the next GC is a full GC.
-// - JIT_WriteBarrier_SATORI_DYNAMIC     - the next GC is not necessarily a full GC, it reads the barrier state (g_write_watch_table).
-//                                         Semantically the same as the Satori barriers that are not patched, such as
-//                                         the NativeAOT RhpAssignRef.
-// - JIT_WriteBarrier_SATORI_DYNAMIC2    - the next GC is a full GC, it reads the barrier state.
+// - JIT_WriteBarrier_SATORI_DYNAMIC     - the next GC is not a full GC (state is 0 or 1, never 2), it reads the
+//                                         barrier state word in JIT_WriteBarrier_Table.
+// - JIT_WriteBarrier_SATORI_DYNAMIC2    - the next GC is a full GC (state is 2 or 1), it reads the barrier state.
 //
 // The concurrent barriers do not check the barrier state, they assume that the GC marks concurrently.
 // The GC switches barriers only when EE is suspended anyway: to a concurrent barrier at the start of
@@ -680,10 +679,10 @@ LOCAL_LABEL(Start_SATORI_DYNAMIC):
 PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_CheckedEntry
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI_DYNAMIC)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI_DYNAMIC)        // null or external (immutable) object
 #else
 PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_CheckedEntry
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI_DYNAMIC)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI_DYNAMIC)        // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -708,10 +707,15 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI_DYNAMIC) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI_DYNAMIC):
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI_DYNAMIC):
+        stlr    x15, [x14]
+        ret     lr
 
     // Not executed. Places the block below within one cache line.
         .balign 64
@@ -720,25 +724,20 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_CheckedEntry
 
     // The barrier state may become concurrent while EE runs, thus this barrier reads it.
     // This must be done after the assignment (in program order).
-        ldr     x17, JIT_WriteBarrier_Offset_WriteWatchTable + LOCAL_LABEL(Start_SATORI_DYNAMIC)    // the address of the barrier state (g_write_watch_table)
-        ldr     x17, [x17]
+    // State 2 uses SATORI_DYNAMIC2, so only states 0 and 1 are possible here.
+        ldr     x17, JIT_WriteBarrier_Offset_WriteWatchTable + LOCAL_LABEL(Start_SATORI_DYNAMIC)    // the barrier state
+        cbnz    x17, LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
 
-    // if src and dst are in the same region, cards are needed only while concurrent (state == 1)
+    // if src and dst are in the same region, cards are not needed
         and     x12, x14, #0xFFFFFFFFFFE00000   // target aligned to region
         cmp     x12, x16
         bne     LOCAL_LABEL(CrossRegion_SATORI_DYNAMIC)
-        tbnz    x17, #0, LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
         ret     lr
 
     LOCAL_LABEL(CrossRegion_SATORI_DYNAMIC):
-    // if state == 2 we do not set or dirty cards.
-        tbnz    x17, #1, LOCAL_LABEL(ExitNoCards_SATORI_DYNAMIC)
-
-    // dst is in another region - cards are needed if src is ephemeral (gen < 2), or while concurrent
+    // dst is in another region - cards are needed if src is ephemeral (gen < 2)
         ldr     w12, [x16, 16]                  // source region + 16 -> generation
         tbz     x12, #1, LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
-        cbnz    x17, LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
-    LOCAL_LABEL(ExitNoCards_SATORI_DYNAMIC):
         ret     lr
 
     // Not executed. Places the card marking below within one cache line.
@@ -783,8 +782,7 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_CheckedEntry
     LOCAL_LABEL(CardSet_SATORI_DYNAMIC):
     // check if concurrent marking is still not in progress
     // (uses x17 so that the card offset in x12 stays live for DirtyCard)
-        ldr     x17, JIT_WriteBarrier_Offset_WriteWatchTable + LOCAL_LABEL(Start_SATORI_DYNAMIC)    // the address of the barrier state
-        ldr     x17, [x17]                           // !barrier state -> !concurrent
+        ldr     x17, JIT_WriteBarrier_Offset_WriteWatchTable + LOCAL_LABEL(Start_SATORI_DYNAMIC)    // the barrier state
         cbnz    x17, LOCAL_LABEL(DirtyCard_SATORI_DYNAMIC)
 
     LOCAL_LABEL(Exit_SATORI_DYNAMIC):
@@ -883,10 +881,10 @@ LOCAL_LABEL(Start_SATORI_DYNAMIC2):
 PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC2_CheckedEntry
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI_DYNAMIC2)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI_DYNAMIC2)        // null or external (immutable) object
 #else
 PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC2_CheckedEntry
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI_DYNAMIC2)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI_DYNAMIC2)        // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -911,18 +909,22 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC2_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI_DYNAMIC2) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI_DYNAMIC2):
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI_DYNAMIC2):
+        stlr    x15, [x14]
+        ret     lr
 
     LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC2):
         stlr    x15, [x14]
 
     // The barrier state may become concurrent while EE runs, thus this barrier reads it.
     // This must be done after the assignment (in program order).
-        ldr     x17, JIT_WriteBarrier_Offset_WriteWatchTable + LOCAL_LABEL(Start_SATORI_DYNAMIC2)    // the address of the barrier state (g_write_watch_table)
-        ldr     x17, [x17]
+        ldr     x17, JIT_WriteBarrier_Offset_WriteWatchTable + LOCAL_LABEL(Start_SATORI_DYNAMIC2)    // the barrier state
 
     // if state == 2 we do not set or dirty cards.
         tbnz    x17, #1, LOCAL_LABEL(Exit_SATORI_DYNAMIC2)
@@ -1036,10 +1038,10 @@ LOCAL_LABEL(Start_SATORI):
 PATCH_LABEL JIT_WriteBarrier_SATORI_CheckedEntry
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI)        // null or external (immutable) object
 #else
 PATCH_LABEL JIT_WriteBarrier_SATORI_CheckedEntry
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI)        // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -1064,10 +1066,15 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI):
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI):
+        stlr    x15, [x14]
+        ret     lr
 
     // Not executed. Places the block below at the start of a cache line.
         .balign 64
@@ -1200,10 +1207,10 @@ LOCAL_LABEL(Start_SATORI2):
 PATCH_LABEL JIT_WriteBarrier_SATORI2_CheckedEntry
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI2)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI2)        // null or external (immutable) object
 #else
 PATCH_LABEL JIT_WriteBarrier_SATORI2_CheckedEntry
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI2)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI2)        // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -1228,7 +1235,7 @@ PATCH_LABEL JIT_WriteBarrier_SATORI2_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI2) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI2):
         str  x15, [x14]
         ret  lr
@@ -1312,10 +1319,10 @@ LOCAL_LABEL(Start_SATORI_CONCURRENT):
 PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT_CheckedEntry
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI_CONCURRENT)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI_CONCURRENT)        // null or external (immutable) object
 #else
 PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT_CheckedEntry
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI_CONCURRENT)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI_CONCURRENT)        // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -1340,10 +1347,15 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI_CONCURRENT) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI_CONCURRENT):
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI_CONCURRENT):
+        stlr    x15, [x14]
+        ret     lr
 
     LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT):
         stlr    x15, [x14]
@@ -1457,10 +1469,10 @@ LOCAL_LABEL(Start_SATORI_CONCURRENT2):
 PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT2_CheckedEntry
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI_CONCURRENT2)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI_CONCURRENT2)        // null or external (immutable) object
 #else
 PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT2_CheckedEntry
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI_CONCURRENT2)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI_CONCURRENT2)        // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -1485,10 +1497,15 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT2_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI_CONCURRENT2) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI_CONCURRENT2):
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI_CONCURRENT2):
+        stlr    x15, [x14]
+        ret     lr
 
     LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2):
         stlr    x15, [x14]
