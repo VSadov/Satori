@@ -457,6 +457,8 @@ private:
     // This lets us skip, without reading the location, references to candidates that end up not relocated.
     static const int INCR_INDEX_SHIFT = 54;
     static const size_t INCR_LOCATION_MASK = ((size_t)1 << INCR_INDEX_SHIFT) - 1;
+    static_assert(SATORI_ADDRESS_SPACE_BITS <= INCR_INDEX_SHIFT, "heap addresses must not reach the bits of the index");
+    static_assert(INCR_MAX_REGIONS < (1 << (64 - INCR_INDEX_SHIFT)), "the index must fit in the top bits");
 
     struct IncrCopyRange
     {
