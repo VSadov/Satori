@@ -408,6 +408,8 @@ private:
     size_t m_estimatedEphemeralReclaim;
     size_t m_estimatedTenuredReclaim;
     size_t m_promotionEstimate;
+    // picks the shard for the next nursery region (see PushNurseryRegion)
+    size_t m_nurseryShardCounter;
 
     int64_t m_osTicksPerMilli;
     int64_t m_osTicksPerMicro;
@@ -1091,6 +1093,8 @@ private:
     bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority);
 
     void PushToEphemeralQueues(SatoriRegion* region);
+    void PushNurseryRegion(SatoriShardedRegionQueue* queue, SatoriRegion* region);
+    void PushToEphemeralBatch(SatoriShardedRegionQueue::Batch* eph, SatoriRegion* region);
     void PushToTenuredQueues(SatoriRegion* region);
 
     void AdjustHeuristics();

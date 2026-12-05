@@ -901,6 +901,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_estimatedEphemeralReclaim = 0;
     m_estimatedTenuredReclaim = 0;
     m_promotionEstimate = 0;
+    m_nurseryShardCounter = 0;
 
     m_occupancy[0] = m_occupancyAcc[0] = 0;
     m_occupancy[1] = m_occupancyAcc[1] = 0;
@@ -1213,14 +1214,45 @@ void SatoriRecycler::PushToEphemeralQueues(SatoriRegion* region)
             Interlocked::Increment(&m_promotionEstimate);
         }
 
-        if (region->HasFinalizables())
+        SatoriShardedRegionQueue* queue = region->HasFinalizables() ?
+            m_ephemeralFinalizationTrackingRegions :
+            m_ephemeralRegions;
+
+        if (region->IsAttachedToAllocatingOwner())
         {
-            m_ephemeralFinalizationTrackingRegions->Push(region);
+            PushNurseryRegion(queue, region);
         }
         else
         {
-            m_ephemeralRegions->Push(region);
+            queue->Push(region);
         }
+    }
+}
+
+// Nursery regions are swept while EE is suspended and take far longer to update than the other regions. (see UpdateRegions)
+// Pushed from one thread, they would all be at the head of its shard and the threads that update regions would find them
+// only when stealing, after their own shards. So they are spread round-robin over the heads of the shards, and the threads
+// share them and start with them.
+// NB: a GC thread pushes these, while EE is suspended, so they are ahead of the regions that the previous GC returned.
+void SatoriRecycler::PushNurseryRegion(SatoriShardedRegionQueue* queue, SatoriRegion* region)
+{
+    _ASSERTE(region->IsAttachedToAllocatingOwner());
+    _ASSERTE(IsBlockingPhase());
+
+    queue->PushToShard(Interlocked::Increment(&m_nurseryShardCounter), region);
+}
+
+// Routes a region that marking has scanned back to the ephemeral queue. The batch appends to the tails, but nursery regions
+// go ahead of the others. (see PushNurseryRegion)
+void SatoriRecycler::PushToEphemeralBatch(SatoriShardedRegionQueue::Batch* eph, SatoriRegion* region)
+{
+    if (region->IsAttachedToAllocatingOwner())
+    {
+        PushNurseryRegion(m_ephemeralRegions, region);
+    }
+    else
+    {
+        eph->Push(region);
     }
 }
 
@@ -5760,7 +5792,7 @@ void SatoriRecycler::ScanFinalizableRegions(SatoriShardedRegionQueue* queue, Mar
                 }
                 else
                 {
-                    eph->Push(region);
+                    PushToEphemeralBatch(eph, region);
                 }
             }
         } while ((region = queue->TryPopDrainOnly()));
@@ -5793,7 +5825,7 @@ void SatoriRecycler::QueueCriticalFinalizablesWorker()
             }
             else
             {
-                eph.Push(region);
+                PushToEphemeralBatch(&eph, region);
             }
         } while ((region = m_finalizationPendingRegions->TryPopDrainOnly()));
 

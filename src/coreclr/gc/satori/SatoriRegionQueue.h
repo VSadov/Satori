@@ -134,6 +134,12 @@ public:
         CurrentShard()->Push(item);
     }
 
+    // Pushes to the shard with the given index, wrapped around the shard count.
+    void PushToShard(size_t index, SatoriRegion* item)
+    {
+        Shard(index & m_shardMask)->Push(item);
+    }
+
     void Enqueue(SatoriRegion* item)
     {
         CurrentShard()->Enqueue(item);
