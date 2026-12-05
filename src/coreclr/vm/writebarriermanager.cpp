@@ -216,9 +216,6 @@ WriteBarrierManager g_WriteBarrierManager;
 
 WriteBarrierManager::WriteBarrierManager() :
     m_currentWriteBarrier(WRITE_BARRIER_UNINITIALIZED)
-#if defined(FEATURE_SATORI_GC) && !defined(WRITE_BARRIER_VARS_INLINE)
-    , m_pSatoriBarrierStateRW(nullptr)
-#endif
 {
     LIMITED_METHOD_CONTRACT;
 }
@@ -507,15 +504,6 @@ void WriteBarrierManager::Initialize()
 
     // The barrier state slot in JIT_WriteBarrier_Table must be naturally aligned for atomic reads and writes.
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(m_pWriteWatchTableImmediate) & 0x7) == 0);
-    if (IsWriteBarrierCopyEnabled())
-    {
-#if defined(HOST_APPLE) && defined(HOST_ARM64)
-        m_pSatoriBarrierStateRW = reinterpret_cast<UINT64*>(m_pWriteWatchTableImmediate);
-#else
-        m_pSatoriBarrierStateRW = static_cast<UINT64*>(
-            ExecutableAllocator::Instance()->MapRW(m_pWriteWatchTableImmediate, sizeof(UINT64), ExecutableAllocator::DoNotAddToCache));
-#endif
-    }
 #endif // FEATURE_SATORI_GC
 
 #endif // !WRITE_BARRIER_VARS_INLINE
@@ -817,17 +805,12 @@ int WriteBarrierManager::UpdateWriteWatchAndCardTableLocations(bool isRuntimeSus
 // so the ARM64 DYNAMIC barriers can read the state with a single literal load without instruction patching.
 void WriteBarrierManager::PublishSatoriBarrierState()
 {
-    _ASSERTE_ALL_BUILDS(m_pSatoriBarrierStateRW != nullptr);
     UINT64 state = static_cast<UINT64>(reinterpret_cast<size_t>(g_write_watch_table));
-    if (*reinterpret_cast<UINT64*>(m_pWriteWatchTableImmediate) != state)
+    UINT64* pStateRX = reinterpret_cast<UINT64*>(m_pWriteWatchTableImmediate);
+    if (*pStateRX != state)
     {
-#if defined(HOST_APPLE) && defined(HOST_ARM64)
-        PAL_JitWriteProtect(true);
-        VolatileStoreWithoutBarrier(m_pSatoriBarrierStateRW, state);
-        PAL_JitWriteProtect(false);
-#else
-        VolatileStoreWithoutBarrier(m_pSatoriBarrierStateRW, state);
-#endif
+        ExecutableWriterHolder<UINT64> stateWriterHolder(pStateRX, sizeof(UINT64), ExecutableAllocator::DoNotAddToCache);
+        VolatileStoreWithoutBarrier(stateWriterHolder.GetRW(), state);
     }
 }
 #endif // !WRITE_BARRIER_VARS_INLINE

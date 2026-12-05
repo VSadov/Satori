@@ -478,7 +478,6 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_Patch_Label_WriteWatchTable
     // dst is in another region - cards are needed if src is ephemeral (gen < 2)
         cmp     dword ptr [rdx + 16], 2
         jl      LOCAL_LABEL(MarkCards_SATORI_DYNAMIC)
-    LOCAL_LABEL(Exit_SATORI_DYNAMIC):
         ret
 
         // Not executed. Places the card marking below within one cache line where the barrier runs, with the constant
@@ -537,6 +536,7 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_Patch_Label_CardTable
         cmp     byte ptr [rax], 4
         je      LOCAL_LABEL(Exit_SATORI_DYNAMIC)
         mov     byte ptr [rax], 4
+     LOCAL_LABEL(Exit_SATORI_DYNAMIC):
         ret
 
     // this is expected to be rare.

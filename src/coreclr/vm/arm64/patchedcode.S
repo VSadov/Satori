@@ -929,7 +929,7 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC2_CheckedEntry
     // if state == 2 we do not set or dirty cards.
         tbnz    x17, #1, LOCAL_LABEL(Exit_SATORI_DYNAMIC2)
 
-    // only x12, x15, x16 and x17 may be trashed here, so we keep the card offset in x12,
+    // only x12, x15, x16 and x17 may be trashed here, so we keep the offset in page in x12,
     // the group address in x15, the page in x16, and reuse x17 for the value being stored.
 
     // fetch card location for x14
@@ -938,12 +938,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC2_CheckedEntry
         ldr     x16, [x12, x16, lsl #3]              // page
         sub     x12, x14, x16   // offset in page
         lsr     x15, x12, #20   // group index
-        lsr     x12, x12, #9    // card offset
         add     x15, x16, x15, lsl #1   // group address (page + index * 2)
 
     // DIRTYING CARD FOR X14
     LOCAL_LABEL(DirtyCard_SATORI_DYNAMIC2):
-        add     x12, x16, x12   // card address
+        add     x12, x16, x12, lsr #9   // card address
         mov     w17, #4
         // must be after the field write to allow concurrent clean
         stlrb   w17, [x12]
@@ -1364,7 +1363,7 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT_CheckedEntry
         ldr     w12, [x16, 16]                  // source region + 16 -> generation
         tbnz    x12, #1, LOCAL_LABEL(Exit_SATORI_CONCURRENT)
 
-    // only x12, x15, x16 and x17 may be trashed here, so we keep the card offset in x12,
+    // only x12, x15, x16 and x17 may be trashed here, so we keep the offset in page in x12,
     // the group address in x15, the page in x16, and reuse x17 for the value being stored.
 
     // fetch card location for x14
@@ -1373,12 +1372,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT_CheckedEntry
         ldr     x16, [x12, x16, lsl #3]              // page
         sub     x12, x14, x16   // offset in page
         lsr     x15, x12, #20   // group index
-        lsr     x12, x12, #9    // card offset
         add     x15, x16, x15, lsl #1   // group address (page + index * 2)
 
     // DIRTYING CARD FOR X14
     LOCAL_LABEL(DirtyCard_SATORI_CONCURRENT):
-        add     x12, x16, x12   // card address
+        add     x12, x16, x12, lsr #9   // card address
         mov     w17, #4
         // must be after the field write to allow concurrent clean
         stlrb   w17, [x12]
@@ -1510,7 +1508,7 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT2_CheckedEntry
     LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2):
         stlr    x15, [x14]
 
-    // only x12, x15, x16 and x17 may be trashed here, so we keep the card offset in x12,
+    // only x12, x15, x16 and x17 may be trashed here, so we keep the offset in page in x12,
     // the group address in x15, the page in x16, and reuse x17 for the value being stored.
 
     // fetch card location for x14
@@ -1519,12 +1517,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT2_CheckedEntry
         ldr     x16, [x12, x16, lsl #3]              // page
         sub     x12, x14, x16   // offset in page
         lsr     x15, x12, #20   // group index
-        lsr     x12, x12, #9    // card offset
         add     x15, x16, x15, lsl #1   // group address (page + index * 2)
 
     // DIRTYING CARD FOR X14
     LOCAL_LABEL(DirtyCard_SATORI_CONCURRENT2):
-        add     x12, x16, x12   // card address
+        add     x12, x16, x12, lsr #9   // card address
         mov     w17, #4
         // must be after the field write to allow concurrent clean
         stlrb   w17, [x12]
