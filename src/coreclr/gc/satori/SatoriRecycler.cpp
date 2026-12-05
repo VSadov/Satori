@@ -902,6 +902,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_estimatedTenuredReclaim = 0;
     m_promotionEstimate = 0;
     m_nurseryShardCounter = 0;
+    m_reusableDrainShard = 0;
 
     m_occupancy[0] = m_occupancyAcc[0] = 0;
     m_occupancy[1] = m_occupancyAcc[1] = 0;
@@ -2670,9 +2671,21 @@ void SatoriRecycler::BlockingCollectImpl()
     RunWithHelp(&SatoriRecycler::DrainDeferredSweepQueue);
     m_deferredSweepRegions->ResetAfterUnsafeDrain();
 
-    // Deliberately not RunWithHelp - the queue is a pointer chase, so discovery is serial
-    // no matter how many threads we throw at it, and helpers only add contention on the head.
-    DrainReusableQueue();
+    // Each shard of the reusable queue is a chain of cache misses to walk. Helpers that claim shards shorten the walk
+    // when the shards are long. Otherwise waking them costs more than it saves, and this thread walks all the shards
+    // at once. (see DrainUnsafeInterleaved)
+    const size_t minRegionsPerShardForHelp = 64;
+    size_t reusableShards = m_reusableRegions->ShardCount();
+    if (reusableShards > 1 && m_reusableRegions->Count() >= reusableShards * minRegionsPerShardForHelp)
+    {
+        m_reusableDrainShard = 0;
+        RunWithHelp(&SatoriRecycler::DrainReusableQueueWorker);
+    }
+    else
+    {
+        DrainReusableQueue(/* claimShards */ false);
+    }
+
     m_reusableRegions->ResetAfterUnsafeDrain();
 
     // all sweeping should be done by now
@@ -7606,10 +7619,12 @@ void SatoriRecycler::DrainDeferredSweepQueue()
 }
 
 // EE is stopped and sweeping is done, so nothing adds to the reusable queue here
-// and these are just regular gen1 regions now. Runs on one thread - see the call site.
+// and these are just regular gen1 regions now.
+// With claimShards, GC threads run this at once and each drains the shards that it claims. Otherwise this drains them all.
+// (see the call site)
 // NOTE: the routing below is a batched PushToEphemeralQueues.
 //       Changes here likely need to be mirrored there.
-void SatoriRecycler::DrainReusableQueue()
+void SatoriRecycler::DrainReusableQueue(bool claimShards)
 {
     _ASSERTE(IsBlockingPhase());
 
@@ -7621,8 +7636,7 @@ void SatoriRecycler::DrainReusableQueue()
     size_t estimatedReclaim = 0;
     size_t promotionEstimate = 0;
 
-    SatoriRegion* curReusableRegion = m_reusableRegions->TryPopUnsafe();
-    while (curReusableRegion)
+    auto route = [&](SatoriRegion* curReusableRegion)
     {
         curReusableRegion->ReusableFor() = SatoriRegion::ReuseLevel::None;
         if (curReusableRegion->HasUnmarkedDemotedObjects())
@@ -7648,8 +7662,27 @@ void SatoriRecycler::DrainReusableQueue()
                 ephemeralLocal.Push(curReusableRegion);
             }
         }
+    };
 
-        curReusableRegion = m_reusableRegions->TryPopUnsafe();
+    if (claimShards)
+    {
+        bool askedForHelp = false;
+        size_t shardCount = m_reusableRegions->ShardCount();
+        size_t index;
+        while ((index = (size_t)(Interlocked::Increment(&m_reusableDrainShard) - 1)) < shardCount)
+        {
+            // the shards after this one are left for helpers
+            if (index + 1 < shardCount)
+            {
+                MaybeAskForHelpOnce(askedForHelp);
+            }
+
+            m_reusableRegions->DrainShardUnsafe(index, route);
+        }
+    }
+    else
+    {
+        m_reusableRegions->DrainUnsafeInterleaved(route);
     }
 
     m_ephemeralWithUnmarkedDemoted->Append(&demotedLocal);
@@ -7665,6 +7698,11 @@ void SatoriRecycler::DrainReusableQueue()
     {
         Interlocked::ExchangeAdd64(&m_promotionEstimate, promotionEstimate);
     }
+}
+
+void SatoriRecycler::DrainReusableQueueWorker()
+{
+    DrainReusableQueue(/* claimShards */ true);
 }
 
 bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)

@@ -410,6 +410,8 @@ private:
     size_t m_promotionEstimate;
     // picks the shard for the next nursery region (see PushNurseryRegion)
     size_t m_nurseryShardCounter;
+    // the next shard of m_reusableRegions for a GC thread to claim (see DrainReusableQueue)
+    volatile int m_reusableDrainShard;
 
     int64_t m_osTicksPerMilli;
     int64_t m_osTicksPerMicro;
@@ -1201,7 +1203,8 @@ private:
     void KeepRegion(SatoriRegion* curRegion);
     bool ShouldReuse(SatoriRegion* curRegion);
     void DrainDeferredSweepQueue();
-    void DrainReusableQueue();
+    void DrainReusableQueue(bool claimShards);
+    void DrainReusableQueueWorker();
     bool DrainDeferredSweepQueueConcurrent(int64_t deadline = 0);
     void DrainDeferredSweepQueueWorkerFn();
     void SweepAndReturnRegion(SatoriRegion* curRegion);
