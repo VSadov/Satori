@@ -812,8 +812,8 @@ public:
     }
 
     // DOTNET_gcBlockingSpin
-    // How long idle helpers spin while a blocking GC is in progress. 0 - same as gcSpin. (default 1 ms)
-    // Helpers that spin through a blocking GC join the next phase at once, instead of waking one by one.
+    // How long idle helpers spin in the pause of a Gen2 that relocates incrementally. 0 - same as gcSpin. (default 1 ms)
+    // Helpers that spin through the pause join the next phase at once, instead of waking one by one.
     static int BlockingSpin()
     {
         return (int)GCConfig::GetBlockingSpin();

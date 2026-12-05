@@ -119,6 +119,7 @@ public:
     bool HelpOnce(bool waitForGC = false);
     void MaybeTriggerGC(gc_reason reason);
     bool IsBlockingPhase();
+    bool IsIncrementalRelocationPause();
     void WaitForTrimmerToStop();
 
     bool ShouldDoConcurrent(int generation);

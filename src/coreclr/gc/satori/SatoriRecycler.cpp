@@ -383,10 +383,10 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             // the OS timer here - only the clock ends this wait, so it must not be the inline one
             const int64_t ticksPerMicro = recycler->m_osTicksPerMicro;
             int64_t lastTick = minipal_hires_ticks();
-            // While a blocking GC is in progress, helpers spin longer (gcBlockingSpin),
+            // In the pause of a Gen2 that relocates incrementally, helpers spin longer (gcBlockingSpin),
             // so that the next phase finds them awake and does not wake them one at a time.
             int spinUs = SatoriUtil::GcSpin();
-            bool blockingSpin = SatoriUtil::BlockingSpin() > spinUs && recycler->IsBlockingPhase();
+            bool blockingSpin = SatoriUtil::BlockingSpin() > spinUs && recycler->IsIncrementalRelocationPause();
             if (blockingSpin)
             {
                 spinUs = SatoriUtil::BlockingSpin();
@@ -1599,6 +1599,16 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
 bool SatoriRecycler::IsBlockingPhase()
 {
     return m_gcState == GC_STATE_BLOCKED;
+}
+
+// The pause of a Gen2 that relocates incrementally, or may - it has candidates and still records references to them.
+// The phases of incremental relocation are short and parallel and must fit its budget, so helpers that wake late cost it
+// the most. In other pauses long spins cost more than late wakes: frequent pauses add up to a lot of CPU, and apps with
+// few threads ran slower with them.
+bool SatoriRecycler::IsIncrementalRelocationPause()
+{
+    return IsBlockingPhase() &&
+        (m_incrRecording || VolatileLoadWithoutBarrier(&m_isIncrementalRelocation));
 }
 
 void SatoriRecycler::WaitForTrimmerToStop()
