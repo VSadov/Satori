@@ -243,9 +243,8 @@ public:
     template <typename F>
     void ForEachFinalizableThreadLocal(F lambda);
 
-    // DEVLOG: devCounts, when given, gets += the tracked finalizables, the unreachable ones, and the ones finalized eagerly
     template <typename F>
-    bool PendFinalizables(F markFn, int condemnedGeneration, int64_t* devCounts = nullptr);
+    bool PendFinalizables(F markFn, int condemnedGeneration);
     void PendCfFinalizables(int condemnedGeneration);
 
     // used for exclusive access to trackers when accessing concurrently with user threads

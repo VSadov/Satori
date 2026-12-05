@@ -93,9 +93,6 @@ class GCScan
     // While fn is set on this thread, the handles that the EE destroys by type are offered to fn first.
     static void SetDeferHandleDestroy(defer_destroy_func* fn);
 
-    // Destroys a handle that fn took.
-    static void DestroyDeferredHandle(OBJECTHANDLE handle, uint32_t type);
-
     // Destroys handles of one type that fn took, locking each handle table once per batch. Reorders the array.
     static void DestroyDeferredHandles(OBJECTHANDLE* handles, size_t count, uint32_t type);
 #endif

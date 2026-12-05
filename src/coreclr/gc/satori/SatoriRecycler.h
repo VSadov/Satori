@@ -288,6 +288,8 @@ private:
     static const int CC_DH_STATE_IDLE = 0;
     static const int CC_DH_STATE_SCANNING = 1;
     static const int CC_DH_STATE_DONE = 2;
+    // how many rounds a concurrent GC may do before its blocking phase (see MarkDependentHandlesConcurrent)
+    static const int CC_DH_ROUNDS = 4;
 
     volatile int m_ccStackMarkState;
     volatile int m_ccStackMarkingThreadsNum;
@@ -334,8 +336,6 @@ private:
     bool m_concurrentCardsDone;
     bool m_concurrentHandlesDone;
     volatile int m_concurrentCleaningState;
-    // the passes of concurrent cleaning that this GC has started (see gcConcCleanPasses)
-    int m_ccCleanPasses;
 
     // the rounds of marking through dependent handles (see MarkDependentHandlesConcurrent)
     volatile int m_ccDhState;
@@ -451,7 +451,6 @@ private:
     // as if the GC did not relocate. Thus the cost is proportional to what we relocate, not to the heap size.
     // candidates are identified by indices 1..INCR_MAX_REGIONS, which must fit in m_relocationCandidateIndex (16 bits)
     // and in the top bits of a recorded location (see INCR_INDEX_SHIFT).
-    // EXPERIMENT: the tables are sized for 1023 candidates, but only m_incrMaxSources are used. (255 by default, as before)
     static const int INCR_MAX_REGIONS = 1023;
 
     // The index of the candidate is kept in the top 10 bits of a recorded location (heap addresses use far fewer than 54 bits).
@@ -469,8 +468,8 @@ private:
     template <bool recording>
     class RefRecorder;
 
-    // What a marking thread saw of a candidate: the references to it and, when counting (EXPERIMENT: gcIncrRelocMarkCounts),
-    // the objects in it that the thread marked and their bytes. An object is in one region, so the bytes fit 32 bits.
+    // What a marking thread saw of a candidate: the references to it, the objects in it that the thread marked
+    // and their bytes. An object is in one region, so the bytes fit 32 bits.
     struct IncrMarkCounts
     {
         int32_t m_refs;
@@ -480,8 +479,6 @@ private:
 
     // true from selection until planning. The marker records references to candidates while it is true.
     volatile bool m_incrRecording;
-    // EXPERIMENT: the marker also counts what it marks in the candidates. (see gcIncrRelocMarkCounts)
-    bool m_incrCountLive;
     bool m_isIncrementalRelocation;
     int m_incrSourceCount;
     int m_incrTargetCount;
@@ -501,8 +498,6 @@ private:
 
     // Selection was done for this GC, even if nothing was selected. Planning then decides how to relocate.
     bool m_incrSelectionDone;
-    // how many sources selection may take, and how many targets (see INCR_MAX_REGIONS)
-    int m_incrMaxSources;
     size_t m_incrSelectedObjs;
     // the budget of the current GC in cost units, and what the kept candidates are estimated to cost.
     size_t m_incrUnitsBudget;
@@ -522,12 +517,13 @@ private:
     double m_incrFitXY;
     // references to candidates that are recorded, per object in candidates
     double m_incrRefsPerObj;
-    // EXPERIMENT: decaying sums of recorded references and of objects in candidates, for the unbiased estimate (see gcIncrRelocSelect)
+    // decaying sums of recorded references and of objects in candidates, over the last several selections.
+    // (the ratio of one selection varies a lot)
     double m_incrRefsSum;
     double m_incrObjsSum;
-    // EXPERIMENT: when marking counts what is alive in the candidates, planning prices them by that, and so the calibration
-    // is per counted unit. Selection prices by what the last sweep saw, scaled by how much of that marking found alive,
-    // which is learned from decaying sums of the counted and of the swept objects and bytes. (see gcIncrRelocMarkCounts)
+    // Planning prices the candidates by what marking counted alive in them, and so the calibration is per counted unit.
+    // Selection prices by what the last sweep saw, scaled by how much of that marking found alive,
+    // which is learned from decaying sums of the counted and of the swept objects and bytes.
     double m_incrLiveObjsSum;
     double m_incrSweptObjsSum;
     double m_incrLiveBytesSum;
@@ -535,7 +531,6 @@ private:
     double m_incrLiveObjsRatio;
     double m_incrLiveBytesRatio;
     int m_incrRootsSamples;
-    int m_incrRefsSamples;
     // when nothing fits the budget, we relocate only occasionally, to see if that changed.
     int m_incrNoRoomCount;
     // measured parts of the current incremental relocation
@@ -559,298 +554,6 @@ private:
     static const int INCR_MAX_SUMMARY_SHARDS = 64;
     static const int INCR_SHARD_TARGETS = 64;
 
-    // DEVLOG: where the free space of the summarized regions is, by the first reason a region is not a source
-    // (in the order IncrEvaluateRegion checks them). See IncrDevClassify.
-    enum IncrDevClass
-    {
-        INCR_DEV_LARGE,
-        INCR_DEV_DEMOTED,
-        INCR_DEV_ATTACHED,
-        INCR_DEV_PINNED_NOW,
-        INCR_DEV_FRESH,
-        INCR_DEV_NO_OBJECTS,
-        INCR_DEV_OVER_HALF,
-        INCR_DEV_SELF_FIT,
-        INCR_DEV_PINNED,
-        INCR_DEV_SOURCE,
-        INCR_DEV_CLASSES
-    };
-
-    struct IncrDevCensus
-    {
-        volatile int64_t m_count[INCR_DEV_CLASSES];
-        volatile int64_t m_free[INCR_DEV_CLASSES];
-    };
-
-    // DEVLOG: where the time of an incremental relocation goes. Phases are the parallel parts that it adds to the pause,
-    // the kinds of work are what threads do in them. (see DevWork)
-    enum IncrDevPhase
-    {
-        INCR_DEV_PH_RELOCATE,
-        INCR_DEV_PH_UPDATE,
-        INCR_DEV_PH_FREE,
-        INCR_DEV_PHASES
-    };
-
-    enum IncrDevWork
-    {
-        // relocating a source, all of it
-        INCR_DEV_W_REGION,
-        // the pass over a source that finds its live bytes (a part of the above)
-        INCR_DEV_W_LIVE,
-        INCR_DEV_W_HANDLES,
-        INCR_DEV_W_STACKS,
-        INCR_DEV_W_FQ,
-        INCR_DEV_W_RANGES,
-        INCR_DEV_W_REFS,
-        // promoting handles, which every Gen2 GC does
-        INCR_DEV_W_PROMOTE,
-        INCR_DEV_W_FREE,
-        INCR_DEV_WORKS
-    };
-
-    // DEVLOG: the stages of a blocking GC, to see where the pause goes
-    enum IncrDevStage
-    {
-        INCR_DEV_ST_START,
-        INCR_DEV_ST_SWEPT,
-        INCR_DEV_ST_MARKED,
-        INCR_DEV_ST_PLANNED,
-        INCR_DEV_ST_RELOCATED,
-        INCR_DEV_ST_UPDATED,
-        INCR_DEV_ST_END,
-        INCR_DEV_STAGES
-    };
-
-    // DEVLOG: ticks. Busy time is summed over the threads that did the work, the ends are from the start of the phase.
-    struct IncrDevProfile
-    {
-        int64_t m_stage[INCR_DEV_STAGES];
-        int64_t m_planTicks;
-        int m_workers;
-        int64_t m_phaseStart[INCR_DEV_PHASES];
-        int64_t m_phaseWall[INCR_DEV_PHASES];
-        size_t m_phaseSeq[INCR_DEV_PHASES];
-        volatile int m_phaseThreads[INCR_DEV_PHASES];
-        volatile size_t m_phaseLastJoin[INCR_DEV_PHASES];
-        volatile int64_t m_workBusy[INCR_DEV_WORKS];
-        volatile size_t m_workEnd[INCR_DEV_WORKS];
-        volatile int64_t m_workCount[INCR_DEV_WORKS];
-    };
-
-    // DEVLOG: where the marking of a GC goes (the MK line). The concurrent stage is a timeline of events, in ticks from
-    // the start of the GC. The blocking mark is split into its stages, and the work in them is summed over the threads.
-    enum MarkDevEvent
-    {
-        // the barrier is concurrent, marking may start
-        MK_EV_BARRIER,
-        // prep starts suspending EE, EE is suspended, EE is restarted
-        MK_EV_PREP,
-        MK_EV_PREP_SUSPENDED,
-        MK_EV_PREP_END,
-        // the concurrent cleaning pass starts and is done
-        MK_EV_CLEAN,
-        MK_EV_CLEAN_DONE,
-        // the switch to blocking, then the blocking GC starts suspending EE (the pause starts here) and EE is suspended
-        MK_EV_BLOCK,
-        MK_EV_SUSPEND,
-        MK_EV_SUSPENDED,
-        // the first round of concurrent marking through dependent handles starts (after the cleaning pass)
-        MK_EV_DH,
-        // the second pass of concurrent cleaning starts (after the dependent handle rounds, see gcConcCleanPasses)
-        MK_EV_RECLEAN,
-        // the waits for the helpers to leave start, before the first and the second pass of cleaning (see HandshakeDevProfile)
-        MK_EV_WAIT1,
-        MK_EV_WAIT2,
-        MK_EVENTS
-    };
-
-    // DEVLOG: the steps of HelpOnceCoreInner, to tell where a helper spent its call
-    enum HelpDevStep
-    {
-        HS_ENTER,
-        HS_STACKS,
-        HS_SWEEP,
-        HS_BARRIER,
-        HS_DEMOTED_REUSABLE,
-        HS_OWN_STACK,
-        HS_DEMOTED_DRAIN,
-        HS_HANDLES,
-        HS_CARDS,
-        HS_PRE_DRAIN,
-        HS_PREP,
-        HS_CLEAN_SKIP,
-        HS_CLEAN,
-        HS_CCDH,
-        HS_FINAL_DRAIN,
-        HS_STEPS
-    };
-
-    // DEVLOG: a wait for the helpers to leave, before a pass of concurrent cleaning can start (see HelpOnceCore).
-    // It waits for the threads that are in HelpOnceCoreInner when it starts. The last of them to leave is described.
-    struct HandshakeDevProfile
-    {
-        // m_ccHelpersNum when the wait started, the helpers that left during the wait and how many of those were workers
-        int m_helpersAtWait;
-        volatile int m_left;
-        volatile int m_leftWorkers;
-        volatile int m_lock;
-        // the last helper to leave: when its call started and when it left (absolute ticks), whether it is a worker,
-        // the CPU time of its call (thread cycles, in GetTimeStamp ticks), the step it left from, and its longest step
-        int64_t m_lastIn;
-        int64_t m_lastOut;
-        int m_lastWorker;
-        int64_t m_lastCycles;
-        int m_lastStep;
-        int m_lastMaxStep;
-        int64_t m_lastMaxStepTicks;
-    };
-
-    // the ends of the stages of BlockingMark
-    enum MarkDevStage
-    {
-        MK_ST_START,
-        MK_ST_STRONG,
-        MK_ST_DH,
-        MK_ST_AFTER,
-        MK_ST_SWEAK,
-        MK_ST_FIN,
-        MK_ST_NEWR,
-        MK_ST_END,
-        MK_STAGES
-    };
-
-    enum MarkDevWork
-    {
-        // MarkStrongReferencesWorker, all of it, and its root scans
-        MK_W_STRONG,
-        MK_W_OWN_STACK,
-        MK_W_HANDLES,
-        // all stacks, the f-queue and demoted objects
-        MK_W_ROOTS,
-        // all blocking drains and cleanings, in any stage
-        MK_W_DRAIN,
-        MK_W_CLEAN,
-        MK_W_HAS_DIRTY,
-        // dependent handle scans (the initial one and the rescans), short weak handles, finalizable regions, critical finalizables
-        MK_W_DH,
-        MK_W_SWEAK,
-        MK_W_FIN,
-        MK_W_CF,
-        // the concurrent dependent handle scans
-        MK_W_CCDH,
-        MK_WORKS
-    };
-
-    enum MarkDevCount
-    {
-        // concurrent draining: objects scanned and marked, references not marked since the child was in a thread-local region
-        MK_C_CC_SCANNED,
-        MK_C_CC_MARKED,
-        MK_C_CC_DEFERRED,
-        // concurrent cleaning: dirty groups and cards cleaned, marked objects visited in them and the children that they marked,
-        // dirty groups left for later since their region was allocating (or not ready), references not marked as above
-        MK_C_CC_GROUPS,
-        MK_C_CC_CARDS,
-        MK_C_CC_OBJS,
-        MK_C_CC_CARD_MARKED,
-        MK_C_CC_ALLOCATING,
-        MK_C_CC_CLEAN_DEFERRED,
-        // blocking draining: objects scanned and marked, the marked ones that are in Gen0/Gen1 regions, and their bytes
-        MK_C_SCANNED,
-        MK_C_MARKED,
-        MK_C_MARKED_BYTES,
-        MK_C_YOUNG,
-        MK_C_YOUNG_BYTES,
-        // blocking cleaning: dirty groups (and the ones in Gen0/Gen1 regions) and cards cleaned, marked objects visited
-        // in them and the children that they marked
-        MK_C_GROUPS,
-        MK_C_YOUNG_GROUPS,
-        MK_C_CARDS,
-        MK_C_OBJS,
-        MK_C_CARD_MARKED,
-        // rounds of DrainAndCleanWorker (all threads) and of MarkNewReachable
-        MK_C_ROUNDS,
-        MK_C_NEW_REACHABLE,
-        // dependent handles: partitions scanned (all passes) and secondaries marked by the scans
-        MK_C_DH_PARTS,
-        MK_C_DH_PROMOTED,
-        // finalizable regions scanned, the tracked finalizables in them, the unreachable ones, and the ones of those
-        // finalized eagerly (weak references, their handle is freed right there or after the pause, see MK_C_FIN_DEFERRED)
-        MK_C_FIN_REGIONS,
-        MK_C_FIN_ITEMS,
-        MK_C_FIN_DEAD,
-        MK_C_FIN_EAGER,
-        // concurrent marking through dependent handles: rounds, partitions scanned and secondaries marked (all rounds)
-        MK_C_CCDH_ROUNDS,
-        MK_C_CCDH_PARTS,
-        MK_C_CCDH_MARKED,
-        // the handles of the weak references finalized eagerly, which are freed after the pause
-        MK_C_FIN_DEFERRED,
-        // the handles that an earlier GC deferred and that this pause had to free
-        MK_C_FIN_PAUSE_FREES,
-        // the passes of concurrent cleaning after the first: as MK_C_CC_GROUPS, MK_C_CC_CARDS, MK_C_CC_OBJS, MK_C_CC_CARD_MARKED,
-        // which then count only the first pass
-        MK_C_RC_GROUPS,
-        MK_C_RC_CARDS,
-        MK_C_RC_OBJS,
-        MK_C_RC_CARD_MARKED,
-        MK_COUNTS
-    };
-
-    // a snapshot of the drain at the end of each stage of BlockingMark
-    enum MarkDevSnap
-    {
-        MK_S_MARKED,
-        MK_S_MARKED_BYTES,
-        MK_S_YOUNG_BYTES,
-        MK_S_DRAIN_BUSY,
-        MK_SNAPS
-    };
-
-    struct MarkDevProfile
-    {
-        int64_t m_start;
-        int64_t m_event[MK_EVENTS];
-        int64_t m_stage[MK_STAGES];
-        // GetTotalAllocatedBytes at the start, at prep and at the switch to blocking
-        size_t m_allocated[3];
-        size_t m_seq;
-        // threads that did strong marking, and when they started, from the start of the blocking mark
-        volatile int m_strongThreads;
-        volatile size_t m_strongLastJoin;
-        volatile int64_t m_strongJoinSum;
-        volatile int64_t m_busy[MK_WORKS];
-        volatile int64_t m_count[MK_COUNTS];
-        int64_t m_snap[MK_STAGES][MK_SNAPS];
-        // the longest scan of a single finalizable region
-        volatile size_t m_finMaxRegion;
-        // the waits before the first and the second pass of concurrent cleaning
-        HandshakeDevProfile m_hs[2];
-    };
-
-    // DEVLOG: who freed the deferred handles (see FreeDeferredHandles)
-    enum
-    {
-        HF_WORKER,
-        HF_APP,
-        HF_PAUSE,
-        HF_KINDS
-    };
-
-    // chunks by how long they took: under 15, 30, 60, 120, 250, 500 usec, and longer
-    static const int HF_BUCKETS = 7;
-
-    // DEVLOG: the freeing of deferred handles, by chunk. Most of it is between GCs, so it accumulates until a GC takes it.
-    struct HandleFreeDevProfile
-    {
-        volatile int64_t m_chunks[HF_KINDS];
-        volatile int64_t m_handles[HF_KINDS];
-        volatile int64_t m_ticks[HF_KINDS];
-        volatile size_t m_maxTicks[HF_KINDS];
-        volatile int64_t m_hist[HF_KINDS][HF_BUCKETS];
-    };
-
     struct DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) IncrSummaryShard
     {
         // a spin lock - the critical section is a few moves in a small heap
@@ -864,8 +567,6 @@ private:
         int m_targetCounts[INCR_TARGET_BUCKETS];
         SatoriIncrEntry m_sources[INCR_MAX_REGIONS];
         SatoriRegion* m_targets[INCR_TARGET_BUCKETS][INCR_SHARD_TARGETS];
-        // DEVLOG
-        IncrDevCensus m_devCensus;
     };
 
     // one shard per processor (up to INCR_MAX_SUMMARY_SHARDS), or null until low latency mode is first seen
@@ -881,8 +582,6 @@ private:
         // what the eligible regions would free, as in IncrSummaryShard
         size_t m_eligibleGain;
         SatoriIncrEntry m_sources[INCR_MAX_REGIONS];
-        // DEVLOG
-        IncrDevCensus m_devCensus;
     };
 
     IncrSourceShard* m_incrGen1Summary;
@@ -895,7 +594,7 @@ private:
         // how many references to each candidate were recorded (with duplicates)
         // Marking threads add to these, the rest is not used while marking. Still, it does not share cache lines with the rest.
         volatile int64_t m_sourceRefs[INCR_MAX_REGIONS];
-        // EXPERIMENT: what marking counted in each candidate (see gcIncrRelocMarkCounts). Marking threads add to these too.
+        // what marking counted in each candidate. Marking threads add to these too.
         // Objects marked as roots are not counted, so these are a bit less than what is alive.
         volatile int64_t m_sourceLiveObjs[INCR_MAX_REGIONS];
         volatile int64_t m_sourceLiveBytes[INCR_MAX_REGIONS];
@@ -935,142 +634,10 @@ private:
 
     IncrCandidates* m_incrCandidates;
 
-    // DEVLOG-BEGIN: what selection, planning and relocation did in the current GC. Logged when SATORI_LOG_DIR is set.
-    struct IncrDevStats
-    {
-        // selection
-        bool m_selected;
-        int m_summarySources;
-        int m_summaryGen1Sources;
-        int m_mergedSources;
-        size_t m_eligibleGain;
-        size_t m_gen2Space;
-        size_t m_toleratedBacklog;
-        size_t m_neededGain;
-        double m_budgetUs;
-        double m_fixedUs;
-        double m_usPerUnit;
-        double m_refsPerObj;
-        size_t m_unitsBudget;
-        int m_selectedSources;
-        int m_selectedGen1Sources;
-        size_t m_selectedGain;
-        size_t m_selectedUnits;
-        int m_skippedForBudget;
-        // 0 - nothing needed, 1 - need met, 2 - ran out of candidates, 3 - no room for anything in the budget
-        int m_stopReason;
-        bool m_probe;
-        int m_targetsFound;
-        int m_targetsSelected;
-        // planning
-        int64_t m_recordedRefs;
-        size_t m_maxRecordedRefs;
-        int m_abandonReason;
-        int m_unmovable;
-        int m_droppedForBudget;
-        int m_notInQueue;
-        int m_relocating;
-        size_t m_plannedUnits;
-        size_t m_plannedGain;
-        double m_predictedUs;
-        // relocation
-        int m_emptyAtRelocation;
-        int64_t m_copiedBytes;
-        double m_measuredUs;
-        double m_rootsUs;
-        // sources that went to a span that fits their occupancy, and the ones that needed the live pass (see gcIncrRelocSpanFit)
-        int m_spanFitHits;
-        int m_spanFitMisses;
-        // what marking counted in all candidates, and in the kept ones, with their occupancy as of the last sweep,
-        // and the ratios that selection used (see gcIncrRelocMarkCounts)
-        int64_t m_liveObjs;
-        int64_t m_liveBytes;
-        size_t m_selectedBytes;
-        int64_t m_keptLiveBytes;
-        size_t m_keptBytes;
-        double m_liveObjsRatio;
-        double m_liveBytesRatio;
-        // regular relocation criteria, every GC
-        size_t m_estimatedReclaim;
-        size_t m_desiredReclaim;
-        size_t m_relocatableActual;
-        size_t m_relocatedRegions;
-        bool m_regularPlanned;
-        // the heap when the blocking stage starts, all sweeping done (what the previous GC left plus allocations since)
-        size_t m_preGen1Regions;
-        size_t m_preGen2Regions;
-        size_t m_preOccupancy[3];
-        size_t m_preInUse;
-        size_t m_preCommitted;
-        size_t m_condemnedRegions;
-        // the GC, filled when it is done
-        size_t m_tMs;
-        size_t m_gcIndex;
-        int m_generation;
-        bool m_lowLatency;
-        bool m_concurrent;
-        bool m_promoteAll;
-        bool m_forceCompact;
-        // 0 - no relocation, 1 - regular, 2 - incremental
-        int m_relocKind;
-        size_t m_pauseUs;
-        size_t m_postInUse;
-        size_t m_postCommitted;
-        // the census of the summary when selection started (Gen2, then Gen1), when there is a summary
-        bool m_hasCensus;
-        int64_t m_censusCount[2][INCR_DEV_CLASSES];
-        int64_t m_censusFree[2][INCR_DEV_CLASSES];
-        // what selection estimated for what it selected
-        size_t m_selectedObjs;
-        double m_selectedRefsEstimate;
-        IncrDevProfile m_prof;
-        MarkDevProfile m_mark;
-        HandleFreeDevProfile m_hf;
-    };
-
-    IncrDevStats m_incrDev;
-    static bool DevLogEnabled();
-    // ticks, when profiling an incremental relocation, otherwise 0
-    int64_t DevTicks();
-    void DevStage(int stage);
-    void DevPhaseStart(int phase);
-    void DevPhaseEnd(int phase);
-    // a thread did a piece of work of the phase, from start (DevTicks) to now
-    void DevWork(int phase, int work, int64_t start);
-    // the marking profile (see MarkDevProfile). Starts with the GC, events and stages are noted once.
-    void DevMarkStart();
-    void DevMarkEvent(int ev);
-    void DevMarkStage(int stage);
-    // a thread did a piece of marking work, from start (DevMarkTicks) to now
-    void DevMarkWork(int work, int64_t start);
-    void DevMarkJoin(int64_t start);
-    void DevMarkAdd(int counter, int64_t value);
-    // a thread freed a chunk of deferred handles, from start (DevMarkTicks) to now
-    void DevHandleFrees(int64_t start, size_t count);
-    // a helper call of HelpOnceCoreInner, for the waits before the passes of cleaning (see HandshakeDevProfile).
-    // DevHelpLeave is called while the thread is still counted as a helper, if DevHelpEnter returned true.
-    static bool DevHelpEnter();
-    static void DevHelpStep(int step);
-    void DevHelpLeave();
-    // a wait for the helpers to leave has started before the given pass of cleaning
-    void DevHelpWait(int pass);
-    // MarkFn<false> that counts the secondaries that the dependent handle scans mark
-    static void DevMarkFnDh(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags);
-    static int IncrDevClassify(SatoriRegion* region, bool gen1);
-    static void IncrDevCount(IncrDevCensus& census, SatoriRegion* region, int cls);
-    void IncrDevTakeCensus();
-    // fills in the GC part of the stats and returns a copy to log once EE is restarted
-    void DevCaptureGc(IncrDevStats& snapshot, size_t pauseUsecs);
-    static void DevWriteGc(const IncrDevStats& snapshot);
-    // DEVLOG-END
-
 private:
     size_t Gen1RegionCount();
     size_t Gen2RegionCount();
     size_t RegionCount();
-
-    // Low latency mode relocates incrementally. (EXPERIMENT: so does normal mode, if asked, see gcIncrRelocNormal)
-    bool IsIncrementalRelocationMode();
 
     static void DeactivateFn(gc_alloc_context* context, void* param);
     static void ConcurrentPhasePrepFn(gc_alloc_context* gcContext, void* param);

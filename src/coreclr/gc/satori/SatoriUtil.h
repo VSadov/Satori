@@ -776,98 +776,6 @@ public:
         return n < 0 ? 25 : (size_t)n;
     }
 
-    // DOTNET_gcIncrRelocNormal (experimental)
-    // Gen2 GCs in normal mode relocate incrementally instead of regularly. Gen1 GCs still relocate regularly.
-    static bool IsIncrementalRelocationInNormalMode()
-    {
-        return GCConfig::GetIncrRelocNormal() && IsIncrementalRelocation();
-    }
-
-    // DOTNET_gcIncrRelocMaxSources (experimental)
-    // How many sources incremental relocation may select. The recycler caps this at what fits its tables.
-    static int IncrRelocMaxSources()
-    {
-        int64_t n = GCConfig::GetIncrRelocMaxSources();
-        return n <= 0 ? 1023 : (int)min(n, (int64_t)INT32_MAX);
-    }
-
-    // DOTNET_gcIncrRelocSelfFit (experimental)
-    // A region that could take its own objects in its own free span may be an incremental relocation source too.
-    static bool IsIncrRelocSelfFit()
-    {
-        return GCConfig::GetIncrRelocSelfFit();
-    }
-
-    // DOTNET_gcIncrRelocSelect (experimental)
-    // 1 - references per object are estimated by decaying sums, not by the cautious average.
-    static bool IsIncrRelocSelectSums()
-    {
-        return (GCConfig::GetIncrRelocSelect() & 1) != 0;
-    }
-
-    // DOTNET_gcIncrRelocSelect (experimental)
-    // 2 - selection takes candidates for twice the budget, planning keeps what fits.
-    // 4 - selection takes candidates for 4 times the budget.
-    // Returns how many times the budget selection takes candidates for.
-    static size_t IncrRelocSelectOver()
-    {
-        int64_t flags = GCConfig::GetIncrRelocSelect();
-        return (flags & 4) != 0 ? 4 : (flags & 2) != 0 ? 2 : 1;
-    }
-
-    // DOTNET_gcIncrRelocSpanFit (experimental)
-    // A source goes to an existing free span that fits its occupancy as of the last sweep, which is at least what is alive in it.
-    // Only when no such span is there, the source is walked to find what is alive, which may fit a smaller span or need a new region.
-    static bool IsIncrRelocSpanFit()
-    {
-        return GCConfig::GetIncrRelocSpanFit();
-    }
-
-    // DOTNET_gcIncrRelocMarkCounts (experimental)
-    // 1 - marking counts the objects and bytes it marks in the candidates, and planning prices the candidates by these.
-    static bool IsIncrRelocMarkCounts()
-    {
-        return (GCConfig::GetIncrRelocMarkCounts() & 1) != 0;
-    }
-
-    // DOTNET_gcIncrRelocMarkCounts (experimental)
-    // 2 - with 1, the counted objects and bytes are priced at 4 times the units.
-    static bool IsIncrRelocMarkCountsScaled()
-    {
-        return (GCConfig::GetIncrRelocMarkCounts() & 3) == 3;
-    }
-
-    // DOTNET_gcConcDhRounds (experimental)
-    // How many rounds of marking through dependent handles a concurrent GC may do before its blocking phase.
-    static int ConcDhRounds()
-    {
-        int64_t n = GCConfig::GetConcDhRounds();
-        return n < 0 ? 4 : (int)min(n, (int64_t)INT32_MAX);
-    }
-
-    // DOTNET_gcConcCleanPasses (experimental)
-    // How many passes of card cleaning a concurrent GC may do before its blocking phase.
-    // At most 7, as the passes of a GC have their own restart states. (see CleanCardsConcurrentCore)
-    static int ConcCleanPasses()
-    {
-        int64_t n = GCConfig::GetConcCleanPasses();
-        return n < 1 ? 1 : (int)min(n, (int64_t)7);
-    }
-
-    // DOTNET_gcDeferHandleFrees (experimental)
-    // The handles of weak references that a blocking GC finalizes are freed after the pause, when GCs can be concurrent.
-    static bool IsDeferHandleFrees()
-    {
-        return GCConfig::GetDeferHandleFrees();
-    }
-
-    // DOTNET_gcBatchHandleFrees (experimental)
-    // The handles that are freed after the pause are freed in batches, which lock each handle table once per batch.
-    static bool IsBatchHandleFrees()
-    {
-        return GCConfig::GetBatchHandleFrees();
-    }
-
     // DOTNET_gcParallel
     static int MaxWorkersCount()
     {
@@ -903,7 +811,7 @@ public:
         return gcSpin;
     }
 
-    // DOTNET_gcBlockingSpin (experimental)
+    // DOTNET_gcBlockingSpin
     // How long idle helpers spin while a blocking GC is in progress. 0 - same as gcSpin. (default 1 ms)
     // Helpers that spin through a blocking GC join the next phase at once, instead of waking one by one.
     static int BlockingSpin()

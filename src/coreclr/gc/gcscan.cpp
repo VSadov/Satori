@@ -103,11 +103,6 @@ void GCScan::SetDeferHandleDestroy(defer_destroy_func* fn)
     Ref_SetDeferHandleDestroy(fn);
 }
 
-void GCScan::DestroyDeferredHandle(OBJECTHANDLE handle, uint32_t type)
-{
-    HndDestroyHandle(HndGetHandleTable(handle), type, handle);
-}
-
 void GCScan::DestroyDeferredHandles(OBJECTHANDLE* handles, size_t count, uint32_t type)
 {
     _ASSERTE(count <= UINT32_MAX);
