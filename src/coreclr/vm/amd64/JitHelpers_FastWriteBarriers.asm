@@ -434,29 +434,23 @@ endif
 
     ; The barrier state may become concurrent while EE runs, thus this barrier reads it.
     ; This must be done after the assignment (in program order).
+    ; State 2 uses SATORI_DYNAMIC2, so only states 0 and 1 are possible here.
 PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_Patch_Label_WriteWatchTable
         mov     r10, 0F0F0F0F0F0F0F0F0h ; the address of the barrier state (g_write_watch_table)
         mov     r11, qword ptr [r10]
+        test    r11, r11
+        jnz     MarkCards
 
-    ; if src and dst are in the same region, cards are needed only while concurrent
+    ; if src and dst are in the same region, cards are not needed
         xor     rdx, rcx
         shr     rdx, 21
         jnz     CrossRegion
-        cmp     r11, 1h
-        je      MarkCards
         ret
 
     CrossRegion:
-    ; if state == 2 we do not set or dirty cards.
-        cmp     r11, 2h
-        je      Exit
-
-    ; dst is in another region - cards are needed if src is ephemeral (gen < 2), or while concurrent
+    ; dst is in another region - cards are needed if src is ephemeral (gen < 2)
         cmp     dword ptr [r8 + 16], 2
         jl      MarkCards
-        test    r11, r11
-        jnz     MarkCards
-    Exit:
         ret
 
     ; Not executed. Places the card marking below within one cache line where the barrier runs, with the constant
@@ -515,6 +509,7 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_Patch_Label_CardTable
         cmp     byte ptr [rax], 4
         je      Exit
         mov     byte ptr [rax], 4
+     Exit:
         ret
 
     ; this is expected to be rare.

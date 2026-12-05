@@ -457,11 +457,11 @@ LOCAL_LABEL(RhpCheckedEntryLocal):
 ALTERNATE_ENTRY RhpCheckedEntry
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign)        // null or external (immutable) object
 #else
 LOCAL_LABEL(RhpCheckedEntryLocal):
 ALTERNATE_ENTRY RhpCheckedEntry
-        cbz     x15, LOCAL_LABEL(JustAssign)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign)        // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -486,10 +486,15 @@ ALTERNATE_ENTRY RhpCheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign):
-ALTERNATE_ENTRY RhpAssignRefAVLocationNotHeap
         str  x15, [x14]
+        ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign):
+ALTERNATE_ENTRY RhpAssignRefAVLocationNotHeap
+        stlr x15, [x14]
         ret  lr
 
     // Not executed. Places the block below within one cache line (RhpAssignRefArm64 starts on a cache line).
@@ -702,17 +707,15 @@ LEAF_ENTRY RhpCheckedLockCmpXchg
 
     LOCAL_LABEL(AssignAndMarkCards_Cmp_Xchg):
         mov    x14, x0                       // x14 = dst
-        mov    x15, x1                       // x15 = val
 
 #ifndef LSE_INSTRUCTIONS_ENABLED_BY_DEFAULT
         PREPARE_EXTERNAL_VAR_INDIRECT_W g_cpuFeatures, 17
         tbz     w17, #ARM64_ATOMICS_FEATURE_FLAG_BIT, LOCAL_LABEL(TryAgainCmpXchg)
 #endif
 
-        mov    x17, x2
-        casal  x2, x1, [x0]                  // exchange
-        mov    x0, x2                        // x0 = result
-        cmp    x2, x17
+        mov    x0, x2
+        casal  x0, x1, [x14]                 // exchange
+        cmp    x0, x2
         bne    LOCAL_LABEL(ExitCmpXchg)
 
     LOCAL_LABEL(ExchangeCompleteCmpXchg):

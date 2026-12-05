@@ -5326,8 +5326,8 @@ BOOL IsIPinVirtualStub(PCODE f_IP)
 typedef uint8_t CODE_LOCATION;
 EXTERN_C CODE_LOCATION RhpAssignRefAVLocation;
 #if defined(FEATURE_SATORI_GC) && (defined(HOST_AMD64) || defined(HOST_ARM64))
-// The Satori RhpAssignRef has a second store, for values that need no cards: null, objects outside of the heap
-// and thread-local assignments.
+// The Satori RhpAssignRef has a second store that can fault on a null target, for values that need no cards:
+// null and objects outside of the heap (and on AMD64, thread-local assignments).
 EXTERN_C CODE_LOCATION RhpAssignRefAVLocationNotHeap;
 #endif
 #if defined(HOST_X86)
