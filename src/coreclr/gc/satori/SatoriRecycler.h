@@ -682,8 +682,8 @@ private:
     void AskForHelpAll();
     void MaybeAskForHelpOnce(bool& askedForHelp);
     void RunWithHelp(void(SatoriRecycler::* method)());
-    bool HelpOnceCore(bool minQuantum);
-    bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority);
+    bool HelpOnceCore(bool minQuantum, bool* pScannedStacks = nullptr);
+    bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority, bool& scannedStacks);
 
     void PushToEphemeralQueues(SatoriRegion* region);
     void PushNurseryRegion(SatoriShardedRegionQueue* queue, SatoriRegion* region);

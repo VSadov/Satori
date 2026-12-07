@@ -953,7 +953,7 @@ int64_t SatoriRecycler::HelpQuantumOsTicks()
                 6); // 15 usec
 }
 
-bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority)
+bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority, bool& scannedStacks)
 {
 
     if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
@@ -961,6 +961,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
         _ASSERTE(IsBarrierConcurrent());
         // help with marking stacks and f-queue, this is urgent since EE is stopped for this.
         BlockingMarkForConcurrentImpl();
+        scannedStacks = true;
     }
 
     int64_t timeStamp = SatoriUtil::GetTimeStamp();
@@ -1128,7 +1129,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
         !m_concurrentCardsDone;
 }
 
-bool SatoriRecycler::HelpOnceCore(bool minQuantum)
+bool SatoriRecycler::HelpOnceCore(bool minQuantum, bool* pScannedStacks)
 {
     if (m_condemnedGeneration == 0)
     {
@@ -1149,15 +1150,21 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
     // set if this thread drives the marking of stacks, see BlockingMarkForConcurrent
     bool ranPrep = false;
     int prepPriority = 0;
+    bool scannedStacks = false;
 
     if (moreWork && m_concurrentCleaningState != CC_CLEAN_STATE_WAIT_FOR_HELPERS)
     {
         Interlocked::Increment(&m_ccHelpersNum);
         if (m_concurrentCleaningState != CC_CLEAN_STATE_WAIT_FOR_HELPERS)
         {
-            moreWork = HelpOnceCoreInner(minQuantum, ranPrep, prepPriority);
+            moreWork = HelpOnceCoreInner(minQuantum, ranPrep, prepPriority, scannedStacks);
         }
         Interlocked::Decrement(&m_ccHelpersNum);
+    }
+
+    if (pScannedStacks != nullptr)
+    {
+        *pScannedStacks = scannedStacks;
     }
 
     if (!moreWork)
@@ -1335,7 +1342,8 @@ void SatoriRecycler::ConcurrentWorkerFn()
 
     while (m_gcState == GC_STATE_CONCURRENT && VolatileLoad(&m_gcStartSequence) == gcStartSequence)
     {
-        if (HelpOnceCore(/*minQuantum*/ false))
+        bool scannedStacks = false;
+        if (HelpOnceCore(/*minQuantum*/ false, &scannedStacks))
         {
             m_noWorkSince = minipal_hires_ticks();
 
@@ -1352,7 +1360,7 @@ void SatoriRecycler::ConcurrentWorkerFn()
             {
                 MaybeAskForHelp();
             }
-            else if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
+            else if (scannedStacks && m_ccStackMarkState == CC_MARK_STATE_MARKING)
             {
                 // We have marked the stacks that we could claim. The thread that suspended EE
                 // invites helpers when it restarts EE, if marking stacks left work behind.
@@ -1568,8 +1576,12 @@ bool SatoriRecycler::BlockingMarkForConcurrent(int* pPriority)
         m_reusableRegionsAlternate = leftovers;
 
         // signal to everybody to start marking roots
+        // NB: not MaybeAskForHelp - the helpers that left while EE was suspending may still count as active.
         VolatileStore((int*)&m_ccStackMarkState, CC_MARK_STATE_MARKING);
-        MaybeAskForHelp();
+        if (m_activeWorkerFn)
+        {
+            AskForHelp();
+        }
 
         // mark demoted regions if any attached to thread contexts
         MarkContext c(this);
