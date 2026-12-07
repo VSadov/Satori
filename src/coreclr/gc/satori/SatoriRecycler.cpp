@@ -459,10 +459,30 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             // Wait returns true if was woken up.
             if (!recycler->m_workerGate.TimedWait(10000))
             {
-                // we timed out (very rare case)
-                // we did not consume the wake, but there could be no more workers sleeping.
-                Interlocked::Decrement(&recycler->m_totalWorkers);
-                return;
+                // We timed out without consuming a wake. Unregister first, then recheck the gate:
+                // an inviter that saw us before the decrement did not create a replacement worker.
+                int remaining = Interlocked::Decrement(&recycler->m_totalWorkers);
+                bool reclaimed = false;
+                if (remaining <= VolatileLoad(&recycler->m_activeWorkers) && recycler->m_gateSignaled)
+                {
+                    int total = remaining;
+                    while (total < recycler->MaxWorkers())
+                    {
+                        int prev = Interlocked::CompareExchange(&recycler->m_totalWorkers, total + 1, total);
+                        if (prev == total)
+                        {
+                            reclaimed = true;
+                            break;
+                        }
+
+                        total = prev;
+                    }
+                }
+
+                if (!reclaimed)
+                {
+                    return;
+                }
             }
 
             // if there is a wake, clear it as it may no longer wake anything
@@ -1718,7 +1738,6 @@ void SatoriRecycler::AskForHelpCore(bool wakeAll)
             !m_workerWoken && Interlocked::CompareExchange(&m_workerWoken, 1, 0) == 0)
         {
             // wake can fold with other wakes, but the presence of wake ensures that something will wake up and check for work.
-            // except if a worker times out and exits, which is very rare, then we may have noone to wake.
             m_workerGate.WakeOne();
         }
     }
