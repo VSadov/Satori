@@ -1381,14 +1381,21 @@ void SatoriRecycler::ConcurrentWorkerFn()
             continue;
         }
 
-        if (m_concurrentCleaningState == CC_CLEAN_STATE_NOT_READY)
+        int cleaningState = VolatileLoad(&m_concurrentCleaningState);
+        if (cleaningState == CC_CLEAN_STATE_CLEANING)
         {
-            // we saw no work available and may not be coming soon, so will exit.
-            // if more work is generated we will be invited back.
+            // Cleaning became runnable after HelpOnceCore looked - go back in and help.
+            continue;
+        }
+
+        if (cleaningState != CC_CLEAN_STATE_DONE)
+        {
+            // NOT_READY, WAIT_FOR_HELPERS, or SETTING_UP: nothing to do right now,
+            // and the thread that advances the phase invites helpers when work is ready.
             break;
         }
 
-        // Past CC_CLEAN_STATE_NOT_READY stage somebody needs to check for more work and for the completion
+        // In CC_CLEAN_STATE_DONE somebody needs to check for more work and for the completion
         // condition while GC_STATE_CONCURRENT. One worker is enough for that.
         // NB: the poller of the previous GC may not have let go yet - it could be the thread that ran the blocking stage
         //     of that GC. Thus a worker claims polling for the GC that it serves, not just a flag.
