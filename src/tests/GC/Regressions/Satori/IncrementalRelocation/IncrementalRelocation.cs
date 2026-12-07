@@ -336,14 +336,19 @@ public static class IncrementalRelocation
     }
 
 #if OVER_SELECTION_PROBE
-    // 264-byte leaf arrays (24-byte header + 30 * 8), 1 in 8 surviving -> ~975 survivors (~257 KB) per 2 MB region.
-    // (264 = 8 * 33 avoids liveBytes % 1024 == 0 debug OOM fault injection in TryGetRelocationTarget, since ~975
+    // 264-byte leaf arrays (24-byte header + 30 * 8), 1 in 7 surviving -> ~1115 survivors (~294 KB) per 2 MB region.
+    // That must stay above 1/8 of a region, or the sweep demotes the sparse regions to Gen1 for reuse (IsDemotionCandidate)
+    // and they never become incremental relocation sources. Debug builds hid that, since their work chunk fault
+    // injection makes demoting ~1000 objects fail.
+    // (264 = 8 * 33 avoids liveBytes % 1024 == 0 debug OOM fault injection in TryGetRelocationTarget, since ~1115
     // survivors per full region is far from any multiple of 128.)
     // Every survivor is held only by a strong handle or as a DependentHandle secondary (zero heap references into
     // the candidate regions). With a 330 us budget (120k units after the initial 300 us fixed estimate):
     // - If direct/dependent-handle marks are not counted, planning prices the candidate at 0 and compacts early.
-    // - When counted (~287k units), the candidate exceeds 1x budget (120k) while fitting 4x over-selection (480k),
-    //   so GCs #1..#16 drop it for cost and the no-room probe must still fire by GC #17..#18.
+    // - When counted (~326k units), the candidate exceeds 1x budget (120k) while fitting 4x over-selection (480k,
+    //   ~415k at the initial 2 refs per object), so GCs #1..#16 drop it for cost and the no-room probe must still
+    //   fire by GC #17..#18.
+    private const int ProbeNodesPerSurvivor = 7;
     private const int ProbeLeafElements = 30;
     private const int ProbeSurvivorCount = 8 * 1024;
     private const int ProbeInterval = 16;
@@ -364,7 +369,7 @@ public static class IncrementalRelocation
 
             GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
 
-            // Sweep the dead 7/8 leaves in low-latency mode so the newly sparse Gen2 regions enter the summary
+            // Sweep the dead 6/7 leaves in low-latency mode so the newly sparse Gen2 regions enter the summary
             // without triggering regular Gen2 compaction.
             if (!CollectProbeGen2(swapStep: 0))
             {
@@ -434,7 +439,7 @@ public static class IncrementalRelocation
         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
 
-        long[][] all = new long[ProbeSurvivorCount * NodesPerSurvivor][];
+        long[][] all = new long[ProbeSurvivorCount * ProbeNodesPerSurvivor][];
         for (int i = 0; i < all.Length; i++)
         {
             long[] leaf = new long[ProbeLeafElements];
@@ -449,8 +454,8 @@ public static class IncrementalRelocation
 
         for (int i = 0; i < half; i++)
         {
-            long[] strongLeaf = all[(i * 2) * NodesPerSurvivor];
-            long[] dependentLeaf = all[(i * 2 + 1) * NodesPerSurvivor];
+            long[] strongLeaf = all[(i * 2) * ProbeNodesPerSurvivor];
+            long[] dependentLeaf = all[(i * 2 + 1) * ProbeNodesPerSurvivor];
             s_probeStrongHandles[i] = GCHandle.Alloc(strongLeaf, GCHandleType.Normal);
             s_probeDependentHandles[i] = new DependentHandle(s_probePrimaries[i], dependentLeaf);
         }
@@ -497,7 +502,7 @@ public static class IncrementalRelocation
     {
         for (int i = 0; i < s_probeStrongHandles.Length; i++)
         {
-            long expectedStrongId = (long)(i * 2) * NodesPerSurvivor;
+            long expectedStrongId = (long)(i * 2) * ProbeNodesPerSurvivor;
             if (s_probeStrongHandles[i].Target is not long[] strongLeaf ||
                 strongLeaf.Length != ProbeLeafElements ||
                 strongLeaf[0] != expectedStrongId ||
@@ -507,7 +512,7 @@ public static class IncrementalRelocation
                 return false;
             }
 
-            long expectedDependentId = (long)(i * 2 + 1) * NodesPerSurvivor;
+            long expectedDependentId = (long)(i * 2 + 1) * ProbeNodesPerSurvivor;
             (object? primary, object? dependent) = s_probeDependentHandles[i].TargetAndDependent;
             if (!ReferenceEquals(primary, s_probePrimaries[i]) ||
                 dependent is not long[] dependentLeaf ||
