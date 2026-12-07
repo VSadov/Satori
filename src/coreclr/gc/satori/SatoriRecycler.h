@@ -293,8 +293,9 @@ private:
 
     // the rounds of marking through dependent handles, which follow the concurrent cleaning
     static const int CC_DH_STATE_IDLE = 0;
-    static const int CC_DH_STATE_SCANNING = 1;
-    static const int CC_DH_STATE_DONE = 2;
+    static const int CC_DH_STATE_STARTING = 1;
+    static const int CC_DH_STATE_SCANNING = 2;
+    static const int CC_DH_STATE_DONE = 3;
     // how many rounds a concurrent GC may do before its blocking phase (see MarkDependentHandlesConcurrent)
     static const int CC_DH_ROUNDS = 4;
 
@@ -682,8 +683,8 @@ private:
     void AskForHelpAll();
     void MaybeAskForHelpOnce(bool& askedForHelp);
     void RunWithHelp(void(SatoriRecycler::* method)());
-    bool HelpOnceCore(bool minQuantum, bool* pScannedStacks = nullptr);
-    bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority, bool& scannedStacks);
+    bool HelpOnceCore(bool minQuantum, bool* pScannedStacks = nullptr, bool* pWaitingForDh = nullptr);
+    bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority, bool& scannedStacks, bool& waitingForDh);
 
     void PushToEphemeralQueues(SatoriRegion* region);
     void PushNurseryRegion(SatoriShardedRegionQueue* queue, SatoriRegion* region);
@@ -727,7 +728,7 @@ private:
     template <bool recording>
     void CleanCardsCore();
     bool MarkHandles(int64_t deadline = 0);
-    bool MarkDependentHandlesConcurrent(int64_t deadline);
+    bool MarkDependentHandlesConcurrent(int64_t deadline, bool* pWaitingForDh = nullptr);
     static void MarkDhSecondaryConcurrent(PTR_PTR_Object ppPrimary, PTR_PTR_Object ppSecondary, ScanContext* sc);
     void ShortWeakPtrScan();
     void ShortWeakPtrScanWorker();

@@ -953,7 +953,7 @@ int64_t SatoriRecycler::HelpQuantumOsTicks()
                 6); // 15 usec
 }
 
-bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority, bool& scannedStacks)
+bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority, bool& scannedStacks, bool& waitingForDh)
 {
 
     if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
@@ -1114,7 +1114,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
         }
 
         // the cleaning has marked what it could, which makes more primaries reachable
-        if (MarkDependentHandlesConcurrent(deadline))
+        if (MarkDependentHandlesConcurrent(deadline, &waitingForDh))
         {
             return true;
         }
@@ -1129,7 +1129,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
         !m_concurrentCardsDone;
 }
 
-bool SatoriRecycler::HelpOnceCore(bool minQuantum, bool* pScannedStacks)
+bool SatoriRecycler::HelpOnceCore(bool minQuantum, bool* pScannedStacks, bool* pWaitingForDh)
 {
     if (m_condemnedGeneration == 0)
     {
@@ -1151,13 +1151,14 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum, bool* pScannedStacks)
     bool ranPrep = false;
     int prepPriority = 0;
     bool scannedStacks = false;
+    bool waitingForDh = false;
 
     if (moreWork && m_concurrentCleaningState != CC_CLEAN_STATE_WAIT_FOR_HELPERS)
     {
         Interlocked::Increment(&m_ccHelpersNum);
         if (m_concurrentCleaningState != CC_CLEAN_STATE_WAIT_FOR_HELPERS)
         {
-            moreWork = HelpOnceCoreInner(minQuantum, ranPrep, prepPriority, scannedStacks);
+            moreWork = HelpOnceCoreInner(minQuantum, ranPrep, prepPriority, scannedStacks, waitingForDh);
         }
         Interlocked::Decrement(&m_ccHelpersNum);
     }
@@ -1165,6 +1166,11 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum, bool* pScannedStacks)
     if (pScannedStacks != nullptr)
     {
         *pScannedStacks = scannedStacks;
+    }
+
+    if (pWaitingForDh != nullptr)
+    {
+        *pWaitingForDh = waitingForDh;
     }
 
     if (!moreWork)
@@ -1343,7 +1349,8 @@ void SatoriRecycler::ConcurrentWorkerFn()
     while (m_gcState == GC_STATE_CONCURRENT && VolatileLoad(&m_gcStartSequence) == gcStartSequence)
     {
         bool scannedStacks = false;
-        if (HelpOnceCore(/*minQuantum*/ false, &scannedStacks))
+        bool waitingForDh = false;
+        if (HelpOnceCore(/*minQuantum*/ false, &scannedStacks, &waitingForDh))
         {
             m_noWorkSince = minipal_hires_ticks();
 
@@ -1360,10 +1367,14 @@ void SatoriRecycler::ConcurrentWorkerFn()
             {
                 MaybeAskForHelp();
             }
-            else if (scannedStacks && m_ccStackMarkState == CC_MARK_STATE_MARKING)
+            else if ((waitingForDh &&
+                      VolatileLoad(&m_ccDhState) == CC_DH_STATE_SCANNING &&
+                      VolatileLoad(&m_ccDhNext) >= SatoriHandlePartitioner::PartitionCount()) ||
+                     (scannedStacks && m_ccStackMarkState == CC_MARK_STATE_MARKING))
             {
-                // We have marked the stacks that we could claim. The thread that suspended EE
-                // invites helpers when it restarts EE, if marking stacks left work behind.
+                // Nothing left for this worker to claim right now: either another thread is
+                // finishing the last dependent-handle partition, or we have marked the stacks
+                // that we could claim and the prep thread will invite helpers on RestartEE.
                 break;
             }
 
@@ -4749,10 +4760,11 @@ bool SatoriRecycler::MarkHandles(int64_t deadline)
 // A secondary can make more primaries reachable, so the handles are scanned in rounds while a round finds something to mark,
 // up to CC_DH_ROUNDS. A round starts once what is marked so far is drained, and ends when all its partitions are scanned.
 // The blocking phase scans dependent handles as before. This only leaves less for it to mark.
-// The rounds do not invite helpers. Partitions are often tiny, and a helper that joins keeps spinning until the concurrent
-// phase ends (see ConcurrentWorkerFn). A round that marks a lot still invites when it publishes full work chunks.
+// The rounds do not invite helpers on start because partitions are often tiny; a round that marks
+// a lot invites when it publishes full work chunks. Surplus workers stand down once all partitions
+// of the round are claimed and the mark queue is empty.
 // Returns true if there is more work.
-bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
+bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline, bool* pWaitingForDh)
 {
     int state = VolatileLoad(&m_ccDhState);
     if (state == CC_DH_STATE_DONE)
@@ -4768,70 +4780,96 @@ bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
             return true;
         }
 
-        if (Interlocked::CompareExchange(&m_ccDhState, CC_DH_STATE_SCANNING, CC_DH_STATE_IDLE) != CC_DH_STATE_IDLE)
+        if (Interlocked::CompareExchange(&m_ccDhState, CC_DH_STATE_STARTING, CC_DH_STATE_IDLE) == CC_DH_STATE_IDLE)
         {
-            return true;
+            m_ccDhRound++;
+            m_ccDhFinished = 0;
+            m_ccDhMarked = 0;
+            m_ccDhNext = 0;
+            // publishes the round fields above before threads can claim partitions or stand down
+            VolatileStore((int*)&m_ccDhState, CC_DH_STATE_SCANNING);
+            state = CC_DH_STATE_SCANNING;
         }
-
-        m_ccDhRound++;
-        m_ccDhFinished = 0;
-        m_ccDhMarked = 0;
-        // publishes the above to the threads that claim partitions
-        VolatileStore((int*)&m_ccDhNext, 0);
+        else
+        {
+            state = VolatileLoad(&m_ccDhState);
+            if (state == CC_DH_STATE_DONE)
+            {
+                return false;
+            }
+        }
     }
 
     int count = SatoriHandlePartitioner::PartitionCount();
-    ScanContext sc;
-    sc.promotion = TRUE;
-    sc.concurrent = true;
-    MarkContext c = MarkContext(this);
-    sc._unused1 = &c;
-
-    while (true)
+    if (state == CC_DH_STATE_SCANNING)
     {
-        // a stale thread may claim a partition of a later round here, which is fine, the claim is all that is needed to scan it
-        int p = VolatileLoad(&m_ccDhNext);
-        if (p >= count)
-        {
-            break;
-        }
+        ScanContext sc;
+        sc.promotion = TRUE;
+        sc.concurrent = true;
+        MarkContext c = MarkContext(this);
+        sc._unused1 = &c;
 
-        if (Interlocked::CompareExchange(&m_ccDhNext, p + 1, p) != p)
+        while (true)
         {
-            continue;
-        }
+            // a stale thread may claim a partition of a later round here, which is fine, the claim is all that is needed to scan it
+            int p = VolatileLoad(&m_ccDhNext);
+            if (p >= count)
+            {
+                break;
+            }
 
-        size_t marked = c.m_marked;
-        sc.thread_number = p;
-        GCScan::GcDhConcurrentScan(MarkDhSecondaryConcurrent, m_condemnedGeneration, 2, &sc);
+            if (Interlocked::CompareExchange(&m_ccDhNext, p + 1, p) != p)
+            {
+                continue;
+            }
 
-        // what the partition marked is published before the round can end, so that the next round waits for it to be drained
-        if (c.m_WorkChunk != nullptr)
-        {
-            m_workList->Push(c.m_WorkChunk);
-            c.m_WorkChunk = nullptr;
-        }
+            size_t marked = c.m_marked;
+            sc.thread_number = p;
+            GCScan::GcDhConcurrentScan(MarkDhSecondaryConcurrent, m_condemnedGeneration, 2, &sc);
 
-        if (c.m_marked != marked)
-        {
-            Interlocked::ExchangeAdd64(&m_ccDhMarked, (int64_t)(c.m_marked - marked));
-        }
+            // what the partition marked is published before the round can end, so that the next round waits for it to be drained
+            if (c.m_WorkChunk != nullptr)
+            {
+                m_workList->Push(c.m_WorkChunk);
+                c.m_WorkChunk = nullptr;
+            }
 
-        if (Interlocked::Increment(&m_ccDhFinished) == count)
-        {
-            // the last partition of the round. Another round, if this one marked something.
-            bool another = m_ccDhMarked != 0 && m_ccDhRound < CC_DH_ROUNDS;
-            VolatileStore((int*)&m_ccDhState, (int)(another ? CC_DH_STATE_IDLE : CC_DH_STATE_DONE));
-        }
+            if (c.m_marked != marked)
+            {
+                Interlocked::ExchangeAdd64(&m_ccDhMarked, (int64_t)(c.m_marked - marked));
+            }
 
-        if (deadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
-        {
-            break;
+            if (Interlocked::Increment(&m_ccDhFinished) == count)
+            {
+                // the last partition of the round. Another round, if this one marked something.
+                bool another = m_ccDhMarked != 0 && m_ccDhRound < CC_DH_ROUNDS;
+                Interlocked::Exchange(&m_ccDhState, another ? CC_DH_STATE_IDLE : CC_DH_STATE_DONE);
+                if (!IsWorkerThread() && m_activeWorkerFn)
+                {
+                    // Surplus workers stand down while the last partition is scanned. If an app
+                    // thread finishes the round, invite a worker to run the next round or finish cleaning.
+                    AskForHelp();
+                }
+            }
+
+            if (deadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
+            {
+                break;
+            }
         }
     }
 
     // help with what the round has marked, while it is still going on elsewhere
     DrainMarkQueuesConcurrent(nullptr, deadline);
+
+    if (pWaitingForDh != nullptr &&
+        VolatileLoad(&m_ccDhState) == CC_DH_STATE_SCANNING &&
+        VolatileLoad(&m_ccDhNext) >= count &&
+        m_workList->IsEmpty())
+    {
+        *pWaitingForDh = true;
+    }
+
     return true;
 }
 
