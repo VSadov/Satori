@@ -1680,7 +1680,34 @@ void SatoriRecycler::MaybeAskForHelp()
 
 void SatoriRecycler::AskForHelp()
 {
-    if (!m_gateSignaled && Interlocked::CompareExchange(&m_gateSignaled, 1, 0) == 0)
+    AskForHelpCore(/* wakeAll */ false);
+}
+
+// Like MaybeAskForHelp, but wakes all sleeping workers rather than one, when a lot of work becomes available
+// at once and workers joining one at a time would be too slow. Workers that find no work go back to sleep.
+// NB: this is a handoff - the workers that left because they could not help may still count as active,
+//     so unlike MaybeAskForHelp this does not skip the invite when the active workers seem to be enough.
+void SatoriRecycler::AskForHelpAll()
+{
+    if (m_activeWorkerFn)
+    {
+        AskForHelpCore(/* wakeAll */ true);
+    }
+}
+
+void SatoriRecycler::AskForHelpCore(bool wakeAll)
+{
+    bool signaled = !m_gateSignaled && Interlocked::CompareExchange(&m_gateSignaled, 1, 0) == 0;
+    if (wakeAll)
+    {
+        if (!m_workerWoken)
+        {
+            Interlocked::CompareExchange(&m_workerWoken, 1, 0);
+        }
+
+        m_workerGate.WakeAll();
+    }
+    else if (signaled)
     {
         // we signaled the gate, but need to make sure a worker will see it, even if all workers have gone to sleep.
         // A spinning worker will see it. Waking a sleeping one then would only make it spin and go back to sleep.
@@ -1708,19 +1735,6 @@ void SatoriRecycler::AskForHelp()
             Interlocked::Decrement(&m_totalWorkers);
             return;
         }
-    }
-}
-
-// Like MaybeAskForHelp, but wakes all sleeping workers rather than one, when a lot of work becomes available
-// at once and workers joining one at a time would be too slow. Workers that find no work go back to sleep.
-// NB: this is a handoff - the workers that left because they could not help may still count as active,
-//     so unlike MaybeAskForHelp this does not skip the invite when the active workers seem to be enough.
-void SatoriRecycler::AskForHelpAll()
-{
-    if (m_activeWorkerFn)
-    {
-        AskForHelp();
-        m_workerGate.WakeAll();
     }
 }
 

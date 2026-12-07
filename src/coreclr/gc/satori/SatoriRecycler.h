@@ -681,6 +681,7 @@ private:
     int64_t HelpQuantumOsTicks();
     void AskForHelp();
     void AskForHelpAll();
+    void AskForHelpCore(bool wakeAll);
     void MaybeAskForHelpOnce(bool& askedForHelp);
     void RunWithHelp(void(SatoriRecycler::* method)());
     bool HelpOnceCore(bool minQuantum, bool* pScannedStacks = nullptr, bool* pWaitingForDh = nullptr);
