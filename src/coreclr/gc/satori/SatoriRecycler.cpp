@@ -461,28 +461,14 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             {
                 // We timed out without consuming a wake. Unregister first, then recheck the gate:
                 // an inviter that saw us before the decrement did not create a replacement worker.
-                int remaining = Interlocked::Decrement(&recycler->m_totalWorkers);
-                bool reclaimed = false;
-                if (remaining <= VolatileLoad(&recycler->m_activeWorkers) && recycler->m_gateSignaled)
+                if (Interlocked::Decrement(&recycler->m_totalWorkers) == 0 &&
+                    VolatileLoad(&recycler->m_gateSignaled) &&
+                    Interlocked::CompareExchange(&recycler->m_totalWorkers, 1, 0) == 0)
                 {
-                    int total = remaining;
-                    while (total < recycler->MaxWorkers())
-                    {
-                        int prev = Interlocked::CompareExchange(&recycler->m_totalWorkers, total + 1, total);
-                        if (prev == total)
-                        {
-                            reclaimed = true;
-                            break;
-                        }
-
-                        total = prev;
-                    }
+                    continue;
                 }
 
-                if (!reclaimed)
-                {
-                    return;
-                }
+                return;
             }
 
             // if there is a wake, clear it as it may no longer wake anything
@@ -1717,7 +1703,7 @@ void SatoriRecycler::AskForHelpAll()
 
 void SatoriRecycler::AskForHelpCore(bool wakeAll)
 {
-    bool signaled = !m_gateSignaled && Interlocked::CompareExchange(&m_gateSignaled, 1, 0) == 0;
+    bool signaled = !VolatileLoad(&m_gateSignaled) && Interlocked::CompareExchange(&m_gateSignaled, 1, 0) == 0;
     if (wakeAll)
     {
         if (!m_workerWoken)
@@ -1744,8 +1730,8 @@ void SatoriRecycler::AskForHelpCore(bool wakeAll)
 
     // if all workers are busy, make another one, up to a limit.
     // if workers are spining/sleeping, we will not add more workers.
-    int totalWorkers = m_totalWorkers;
-    if (m_activeWorkers >= totalWorkers &&
+    int totalWorkers = VolatileLoad(&m_totalWorkers);
+    if (VolatileLoad(&m_activeWorkers) >= totalWorkers &&
         totalWorkers < MaxWorkers() &&
         Interlocked::CompareExchange(&m_totalWorkers, totalWorkers + 1, totalWorkers) == totalWorkers)
     {
