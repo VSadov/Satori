@@ -3930,6 +3930,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
 
     // when not claiming, skip the pages before the one where we stopped. (pages are never removed from the map)
     SatoriPage* resumePage = claiming ? nullptr : pRestart->page;
+    size_t skipped = 0;
 
     m_heap->ForEachPageUntil(
         [&](SatoriPage* page)
@@ -3954,6 +3955,20 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                 uint8_t currentScanTicket = GetCardScanTicket();
                 if (page->ScanTicket() == currentScanTicket)
                 {
+                    if (!claiming && (skipped += 8) >= 128)
+                    {
+                        skipped = 0;
+                        _ASSERTE(deadline != 0);
+                        if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                        {
+                            pRestart->page = page;
+                            pRestart->ii = page->CardGroupCount();
+                            pRestart->j = 0;
+                            revisit = true;
+                            return true;
+                        }
+                    }
+
                     // this is not a timeout, continue to next page
                     return false;
                 }
@@ -3978,6 +3993,19 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
 
                 while (ii < groupCount)
                 {
+                    if (!claiming && ++skipped >= 128)
+                    {
+                        skipped = 0;
+                        _ASSERTE(deadline != 0);
+                        if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                        {
+                            pRestart->ii = ii;
+                            pRestart->j = restartCard;
+                            revisit = true;
+                            return true;
+                        }
+                    }
+
                     size_t i = SatoriUtil::WrapIndex(ii + offset, groupCount);
                     ii++;
 
@@ -4208,6 +4236,19 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                     // All groups/cards are accounted in this page - either visited or claimed.
                     // No marking work is left here, set the ticket to indicate that.
                     page->ScanTicket() = currentScanTicket;
+                }
+            }
+            else if (!claiming && (skipped += 8) >= 128)
+            {
+                skipped = 0;
+                _ASSERTE(deadline != 0);
+                if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                {
+                    pRestart->page = page;
+                    pRestart->ii = page->CardGroupCount();
+                    pRestart->j = 0;
+                    revisit = true;
+                    return true;
                 }
             }
 
