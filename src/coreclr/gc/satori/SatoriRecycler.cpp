@@ -3666,6 +3666,7 @@ struct ConcurrentCardsRestart
     // which GC and which kind of walk the state belongs to
     int64_t walkId;
     SatoriPage* page;
+    size_t mapIndex;
     size_t ii;
     size_t rndOffset;
     // only cleaning without claiming stops within a group and keeps track of its pass.
@@ -3694,6 +3695,7 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
     {
         pRestart->walkId = walkId;
         pRestart->page = nullptr;
+        pRestart->mapIndex = SIZE_MAX;
         pRestart->ii = 0;
         pRestart->rndOffset = ThreadSpecificNumber(walkId);
     }
@@ -3929,6 +3931,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
     {
         pRestart->walkId = walkId;
         pRestart->page = nullptr;
+        pRestart->mapIndex = SIZE_MAX;
         pRestart->ii = 0;
         pRestart->rndOffset = ThreadSpecificNumber(walkId);
         pRestart->j = 0;
@@ -3949,23 +3952,14 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
     // does not change during a GC. a local copy is not reloaded from the recycler for every reference.
     const int condemnedGeneration = m_condemnedGeneration;
 
-    // when not claiming, skip the pages before the one where we stopped. (pages are never removed from the map)
-    SatoriPage* resumePage = claiming ? nullptr : pRestart->page;
+    // when not claiming, resume directly from the map index where the previous assist stopped.
+    size_t startMapIndex = claiming ? SIZE_MAX : pRestart->mapIndex;
     size_t skipped = 0;
 
     m_heap->ForEachPageUntil(
-        [&](SatoriPage* page)
+        startMapIndex,
+        [&](SatoriPage* page, size_t mapIndex)
         {
-            if (!claiming && resumePage)
-            {
-                if (page != resumePage)
-                {
-                    return false;
-                }
-
-                resumePage = nullptr;
-            }
-
             int8_t pageState = page->CardState();
             // visit and advance all non-blank pages/groups, not just dirty as that would leave remembered for nonconcurrent visit.
             // the completion criteria is all non-blank pages/groups checked for dirty, cleaned if needed and advanced to current ticket
@@ -3982,10 +3976,12 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                         _ASSERTE(deadline != 0);
                         if (SatoriUtil::GetTimeStamp() - deadline > 0)
                         {
-                            pRestart->page = page;
-                            pRestart->ii = page->CardGroupCount();
-                            pRestart->j = 0;
-                            revisit = true;
+                            if (mapIndex > 1)
+                            {
+                                pRestart->mapIndex = mapIndex - 1;
+                                revisit = true;
+                            }
+
                             return true;
                         }
                     }
@@ -4008,6 +4004,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                 {
                     // it is a new page
                     pRestart->page = page;
+                    pRestart->mapIndex = mapIndex;
                     ii = 0;
                     restartCard = 0;
                 }
@@ -4244,9 +4241,21 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                         {
                             // timed out, there could be more work
                             // save where we would restart if we see this page again
-                            pRestart->ii = ii;
-                            pRestart->j = 0;
-                            revisit = true;
+                            if (!claiming && ii >= groupCount)
+                            {
+                                if (mapIndex > 1)
+                                {
+                                    pRestart->mapIndex = mapIndex - 1;
+                                    revisit = true;
+                                }
+                            }
+                            else
+                            {
+                                pRestart->ii = ii;
+                                pRestart->j = 0;
+                                revisit = true;
+                            }
+
                             return true;
                         }
                     }
@@ -4265,15 +4274,37 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                 _ASSERTE(deadline != 0);
                 if (SatoriUtil::GetTimeStamp() - deadline > 0)
                 {
-                    pRestart->page = page;
-                    pRestart->ii = page->CardGroupCount();
-                    pRestart->j = 0;
-                    revisit = true;
+                    if (mapIndex > 1)
+                    {
+                        pRestart->mapIndex = mapIndex - 1;
+                        revisit = true;
+                    }
+
                     return true;
                 }
             }
 
             // not a timeout, continue iterating
+            return false;
+        },
+        [&](size_t nextMapIndex)
+        {
+            if (!claiming && ++skipped >= 128)
+            {
+                skipped = 0;
+                _ASSERTE(deadline != 0);
+                if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                {
+                    if (nextMapIndex > 0)
+                    {
+                        pRestart->mapIndex = nextMapIndex;
+                        revisit = true;
+                    }
+
+                    return true;
+                }
+            }
+
             return false;
         }
     );
