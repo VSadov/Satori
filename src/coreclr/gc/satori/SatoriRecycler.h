@@ -293,9 +293,8 @@ private:
 
     // the rounds of marking through dependent handles, which follow the concurrent cleaning
     static const int CC_DH_STATE_IDLE = 0;
-    static const int CC_DH_STATE_STARTING = 1;
-    static const int CC_DH_STATE_SCANNING = 2;
-    static const int CC_DH_STATE_DONE = 3;
+    static const int CC_DH_STATE_SCANNING = 1;
+    static const int CC_DH_STATE_DONE = 2;
     // how many rounds a concurrent GC may do before its blocking phase (see MarkDependentHandlesConcurrent)
     static const int CC_DH_ROUNDS = 4;
 
