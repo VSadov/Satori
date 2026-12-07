@@ -450,6 +450,9 @@ private:
     volatile int m_totalWorkers;
     // Workers that spin waiting for the gate. While there are some, an invite does not need to wake a sleeping worker.
     volatile int m_spinningWorkers;
+    // Busy workers that do not count as active, so that the blocking stage does not wait for them: a worker thread
+    // that runs the blocking stage and the poller while it yields. They cannot take an invite either. (see BusyWorkers)
+    volatile int m_busyInactiveWorkers;
 
     void(SatoriRecycler::* volatile m_activeWorkerFn)();
 
@@ -676,6 +679,7 @@ private:
 
     static void WorkerThreadMainLoop(void* param);
     int MaxWorkers();
+    int BusyWorkers();
     int64_t HelpQuantumTimeStampTicks();
     int64_t HelpQuantumOsTicks();
     void AskForHelp();

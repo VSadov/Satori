@@ -204,6 +204,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_activeWorkers= 0;
     m_totalWorkers = 0;
     m_spinningWorkers = 0;
+    m_busyInactiveWorkers = 0;
 
     m_noWorkSince = 0;
 
@@ -460,10 +461,13 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             if (!recycler->m_workerGate.TimedWait(10000))
             {
                 // We timed out without consuming a wake. Unregister first, then recheck the gate:
-                // an inviter that saw us before the decrement did not create a replacement worker.
-                if (Interlocked::Decrement(&recycler->m_totalWorkers) == 0 &&
-                    VolatileLoad(&recycler->m_gateSignaled) &&
-                    Interlocked::CompareExchange(&recycler->m_totalWorkers, 1, 0) == 0)
+                // an inviter that counted us as idle before the decrement did not create a worker.
+                // If no other worker could take the invite, stay for it, unless an inviter has already replaced us. (see BusyWorkers)
+                int remaining = Interlocked::Decrement(&recycler->m_totalWorkers);
+                if (VolatileLoad(&recycler->m_gateSignaled) &&
+                    remaining <= recycler->BusyWorkers() &&
+                    remaining < recycler->MaxWorkers() &&
+                    Interlocked::CompareExchange(&recycler->m_totalWorkers, remaining + 1, remaining) == remaining)
                 {
                     continue;
                 }
@@ -1432,12 +1436,15 @@ void SatoriRecycler::ConcurrentWorkerFn()
         // Let a ready thread run meanwhile, if there is one on this CPU. App threads may need the CPU more than we do.
         // We may not get the CPU back for a whole quantum then, so do not count as active while we yield - if another
         // thread starts the blocking stage meanwhile, the blocking stage waits for the active workers to leave.
+        // We cannot take an invite while we yield either, so count as busy meanwhile. (see BusyWorkers)
         // NB: the blocking stage changes the GC state before it waits for active workers, and we look at the state after
         //     we count as active again. Both sides have full fences in between, thus either the blocking stage waits for us,
         //     or we see the state change and leave without helping.
+        Interlocked::Increment(&m_busyInactiveWorkers);
         Interlocked::Decrement(&m_activeWorkers);
         GCToOSInterface::YieldThread(0);
         Interlocked::Increment(&m_activeWorkers);
+        Interlocked::Decrement(&m_busyInactiveWorkers);
 
         int64_t pollDeadline = minipal_hires_ticks() + m_osTicksPerMicro * 4;
         while (m_gcState == GC_STATE_CONCURRENT && minipal_hires_ticks() < pollDeadline)
@@ -1676,6 +1683,20 @@ int SatoriRecycler::MaxWorkers()
     return workerCount;
 }
 
+// The workers that cannot take an invite now: the active workers and the busy workers that do not count as active.
+// A worker that runs the blocking stage does not count as active, so that it can wait for the helpers to leave,
+// and the poller does not count as active while it yields, so that the blocking stage does not wait for it.
+// A worker that times out uses this to decide whether it is the last one that could take a pending invite.
+// NB: the counts are read separately, so this can be off by one while a worker enters or leaves such a state.
+//     We read the active count first, and a worker that enters counts as busy before it stops counting as active,
+//     so it is counted at least once. Counting it twice can keep a worker that could leave.
+//     A worker that leaves can be missed, but it takes the invite when it gets back to the gate.
+int SatoriRecycler::BusyWorkers()
+{
+    int activeWorkers = VolatileLoad(&m_activeWorkers);
+    return activeWorkers + VolatileLoad(&m_busyInactiveWorkers);
+}
+
 void SatoriRecycler::MaybeAskForHelp()
 {
     if (m_activeWorkerFn && m_activeWorkers < MaxWorkers())
@@ -1730,6 +1751,10 @@ void SatoriRecycler::AskForHelpCore(bool wakeAll)
 
     // if all workers are busy, make another one, up to a limit.
     // if workers are spining/sleeping, we will not add more workers.
+    // NB: unlike BusyWorkers, this looks only at the active workers, so the poller looks idle while it yields, and so does
+    //     a worker that runs the blocking stage. The poller helps again right after the yield, and the pause has the workers
+    //     that the concurrent phases before it needed. Adding more for the pause mostly adds CPU, as stages like relocation,
+    //     which copies memory, stop getting faster well before all CPUs help.
     int totalWorkers = VolatileLoad(&m_totalWorkers);
     if (VolatileLoad(&m_activeWorkers) >= totalWorkers &&
         totalWorkers < MaxWorkers() &&
@@ -2161,6 +2186,9 @@ void SatoriRecycler::BlockingCollectImpl()
     if (IsWorkerThread())
     {
         // do not consider ourselves a worker to not wait forever when we need workers to leave.
+        // We still cannot take an invite, so a worker that times out must not leave it to us.
+        // NB: count as busy before we stop counting as active, so that we are not seen as idle meanwhile. (see BusyWorkers)
+        Interlocked::Increment(&m_busyInactiveWorkers);
         Interlocked::Decrement(&m_activeWorkers);
     }
     else
@@ -2286,6 +2314,7 @@ void SatoriRecycler::BlockingCollectImpl()
         // interlocked because even though we saw no workers after m_activeWorkerFn was reset,
         // some delayed workers may later still come and look for work.
         Interlocked::Increment(&m_activeWorkers);
+        Interlocked::Decrement(&m_busyInactiveWorkers);
     }
 
     m_gcCount[0]++;
