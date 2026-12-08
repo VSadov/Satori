@@ -259,6 +259,10 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     }
 
     InitializeIncrementalRelocation();
+    if (!InitializeFullGCNotification())
+    {
+        return false;
+    }
 
     m_gcState = GC_STATE_NONE;
     // The first GC is a full GC (see m_nextGcIsFullGc), thus cards are not needed until then.
@@ -861,6 +865,12 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
                       reason == gc_reason::reason_induced_compacting ||
                       reason == gc_reason::reason_induced_aggressive;
         FIRE_EVENT(GCTriggered, (uint32_t)reason);
+
+        // A full GC notification for a Gen2 that the budget check did not announce. It must come before anything is marked.
+        if (generation == 2 && !m_isInduced && VolatileLoadWithoutBarrier(&m_fgnPercent) != 0)
+        {
+            SignalFullGCApproachAtGcStart();
+        }
 
         m_trimmer.SetStopSuggested();
 
@@ -1654,6 +1664,10 @@ void SatoriRecycler::WaitForTrimmerToStop()
 
 void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
 {
+    // A full GC notification does not start a GC, so the GC rate does not hold it back.
+    // It also comes before a GC that this call may start.
+    MaybeCheckFullGCApproach();
+
     int generation = 0;
 
     if (GetNowMillis() < m_gcNextTimeTarget)
@@ -1669,7 +1683,7 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
 
     // gen2 allocations are rare and do not count towards gen1 budget since gen1 will not help with that
     // they can be big though, so check if by any chance gen2 allocs alone pushed us over the limit
-    if (m_gen2AddedSinceLastCollection * SatoriUtil::Gen2Target() / 100 > m_totalLimit)
+    if (Gen2DirectAllocPressure() > m_totalLimit)
     {
         generation = 2;
     }
@@ -2090,6 +2104,11 @@ void SatoriRecycler::BlockingCollectImpl()
     // we may still have some deferred sweeping to do, but
     // that is unobservable to EE, so tell EE that we are done
     GCToEEInterface::GcDone(m_condemnedGeneration);
+
+    if (m_condemnedGeneration == 2 && m_fgnApproachPending)
+    {
+        SignalFullGCComplete();
+    }
 
     if (walkHeapForDiagnostics)
     {
