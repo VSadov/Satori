@@ -120,7 +120,6 @@ int SatoriRecycler::WaitForFullGCEvent(GCEvent* event, int millisecondsTimeout)
         return wait_full_gc_na;
     }
 
-    // CoreCLR enters in the cooperative mode; NativeAOT enters in the preemptive mode.
     // Wait in the preemptive mode, so that GCs, the one that ends the wait included, can proceed.
     bool toggled = GCToEEInterface::EnablePreemptiveGC();
     // -1 is INFINITE
