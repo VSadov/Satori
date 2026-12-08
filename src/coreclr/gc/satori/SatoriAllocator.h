@@ -70,8 +70,11 @@ public:
     // Only where no thread scans a stack: in the trimmer, or in a trim on request after the GC has marked.
     void DrainRegionCache();
 
-    // For a no-GC region: adds `count` regions, committed in full, to the region cache, over its cap. (see SatoriRecycler::StartNoGcRegion)
-    bool TryParkCommittedRegions(size_t count);
+    // For a no-GC region: stages `count` regions, committed in full, privately, then publishes them to the region cache
+    // once the region is active, or frees them on failure. (see SatoriRecycler::StartNoGcRegion)
+    bool TryStageCommittedRegions(size_t count, SatoriRegionQueue* staging);
+    void PublishStagedRegions(SatoriRegionQueue* staging);
+    void FreeStagedRegions(SatoriRegionQueue* staging);
     // Frees what the cache holds over its cap into the free granules. Only while no GC can run. (see FreeToBitmap)
     void TrimRegionCacheToCap();
 
@@ -203,6 +206,7 @@ private:
 
     void UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext * context);
     bool GatedThreadLocalCollectAndRetry(SatoriRegion* region, size_t allocBytes, size_t size, ThreadLocalCollectionTrigger trigger);
+    NOINLINE void RefundUnusedSmallContextForNoGc(SatoriAllocationContext* context);
     SatoriObject* AllocRegular(SatoriAllocationContext* context, size_t size, uint32_t flags);
     SatoriObject* AllocRegularShared(SatoriAllocationContext* context, size_t size, uint32_t flags);
     SatoriObject* AllocLarge(SatoriAllocationContext* context, size_t size, uint32_t flags);

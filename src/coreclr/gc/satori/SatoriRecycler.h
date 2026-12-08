@@ -156,26 +156,49 @@ public:
         return m_noGcState == NOGC_ACTIVE;
     }
 
+    uint64_t NoGcSequence()
+    {
+        return m_noGcSequence;
+    }
+
+    FORCEINLINE bool NeedsNoGcAllowanceCheck(size_t size, bool isLarge)
+    {
+        return m_noGcState == NOGC_ACTIVE &&
+            (isLarge ? m_noGcLargeRemaining : m_noGcSmallRemaining) < (int64_t)size;
+    }
+
     // At the entry of an allocation slow path, before it may trigger a GC or poll for suspension, so it is a GC-safe point.
     // A hint: OnNoGcAllowanceExhausted checks again under the lock.
     FORCEINLINE void CheckNoGcAllowance(size_t size, bool isLarge)
     {
-        if (m_noGcState == NOGC_ACTIVE &&
-            (isLarge ? m_noGcLargeRemaining : m_noGcSmallRemaining) < (int64_t)size)
+        if (NeedsNoGcAllowanceCheck(size, isLarge))
         {
             OnNoGcAllowanceExhausted(size, isLarge);
         }
     }
 
-    // Lock-free. Concurrent threads may each pass the entry check and overshoot by a refill or an object.
-    // The next slow-path entry anywhere sees that.
-    FORCEINLINE void ChargeNoGcAllowance(size_t bytes, bool isLarge)
+    // Lock-free. Concurrent threads may each pass the entry check and overshoot by a refill or an object;
+    // the next slow-path entry anywhere or EndNoGcRegion sees that. Returns the sequence of the charged region, or 0.
+    FORCEINLINE uint64_t ChargeNoGcAllowance(size_t bytes, bool isLarge)
     {
-        // StartNoGcRegion sets the counters before it publishes NOGC_ACTIVE. No acquire is needed for that:
+        // StartNoGcRegion sets the sequence and counters before it publishes NOGC_ACTIVE. No acquire is needed for that:
         // the interlocked add is ordered after this read, so it cannot apply to the counters from before.
         if (m_noGcState == NOGC_ACTIVE)
         {
+            uint64_t seq = m_noGcSequence;
             Interlocked::ExchangeAdd64(isLarge ? &m_noGcLargeRemaining : &m_noGcSmallRemaining, -(int64_t)bytes);
+            return seq;
+        }
+
+        return 0;
+    }
+
+    // Returns unused bytes of an allocation context that was charged to region `seq` when the context is closed.
+    FORCEINLINE void RefundNoGcSmallAllowance(size_t bytes, uint64_t seq)
+    {
+        if (m_noGcState == NOGC_ACTIVE && m_noGcSequence == seq)
+        {
+            Interlocked::ExchangeAdd64(&m_noGcSmallRemaining, (int64_t)bytes);
         }
     }
 
@@ -363,6 +386,7 @@ private:
     // Lock order: this lock before the locks of the allocator and of the queues.
     SatoriLock m_noGcLock;
     // under m_noGcLock
+    volatile uint64_t m_noGcSequence;
     int m_noGcEndStatus;
     int64_t m_noGcSmallAllowance;
     int64_t m_noGcLargeAllowance;

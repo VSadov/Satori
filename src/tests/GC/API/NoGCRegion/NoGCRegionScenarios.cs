@@ -34,6 +34,9 @@ public class NoGCRegionScenarios
             (nameof(HugeObjectWithinAllowance), HugeObjectWithinAllowance),
             (nameof(SmallAllowanceExceeded), SmallAllowanceExceeded),
             (nameof(LargeAllowanceExceeded), LargeAllowanceExceeded),
+            (nameof(SmallContextRefillAndRetirementWithinAllowance), SmallContextRefillAndRetirementWithinAllowance),
+            (nameof(ConcurrentOverrunDetectedOnEnd), ConcurrentOverrunDetectedOnEnd),
+            (nameof(ReserveCoversOmittedLohSplitUnderConcurrentChurn), ReserveCoversOmittedLohSplitUnderConcurrentChurn),
             (nameof(LohEqualTotalSize), LohEqualTotalSize),
             (nameof(ForcedCollectEndsRegion), ForcedCollectEndsRegion),
             (nameof(OptimizedCollectKeepsRegion), OptimizedCollectKeepsRegion),
@@ -82,8 +85,16 @@ public class NoGCRegionScenarios
     private static void StartRegion(long totalSize, long lohSize = -1)
     {
         bool started = lohSize < 0 ? GC.TryStartNoGCRegion(totalSize) : GC.TryStartNoGCRegion(totalSize, lohSize);
-        Assert.True(started, $"TryStartNoGCRegion({totalSize}, {lohSize}) failed");
-        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        if (!started)
+        {
+            Assert.Fail($"TryStartNoGCRegion({totalSize}, {lohSize}) failed");
+        }
+
+        GCLatencyMode mode = GCSettings.LatencyMode;
+        if (mode != GCLatencyMode.NoGCRegion)
+        {
+            Assert.Fail($"Expected NoGCRegion, got {mode}");
+        }
     }
 
     // Allocates about `bytes` in small arrays, and keeps one in `keepEvery` alive in `keep`, if given.
@@ -189,6 +200,183 @@ public class NoGCRegionScenarios
 
         Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
         Assert.Throws<InvalidOperationException>(() => GC.EndNoGCRegion());
+        GC.KeepAlive(keep);
+    }
+
+    private static void RunOnThread(Action body)
+    {
+        Exception error = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                body();
+            }
+            catch (Exception e)
+            {
+                error = e;
+            }
+        });
+        thread.Start();
+        thread.Join();
+        if (error is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+        }
+    }
+
+    // Extending or retiring an allocation context whose bytes were already charged to the region must not double-charge
+    // or check the full object size against what remains after the initial 64 KB refill, and shared refills must clamp/refund too.
+    private static void SmallContextRefillAndRetirementWithinAllowance()
+    {
+        // Shared-region allocations: 200 * 1 KB = 200 KB within a 256 KB budget (~68.8 KB headroom > 64 KB refill quantum,
+        // while 200 unrefunded 512-byte index-aligned shared refills would charge ~300 KB and exceed the allowance).
+        RunOnThread(() =>
+        {
+            t_sink = Array.Empty<byte>();
+            StartRegion(256 * 1024);
+            for (int i = 0; i < 200; i++)
+            {
+                t_sink = new byte[1000];
+            }
+
+            GC.EndNoGCRegion();
+            t_sink = null;
+        });
+
+        // Fast-allocating thread (private 2 MB region):
+        //  1. < 32 KB objects (5 * 28 KB = 140 KB within 148 KB): two 64 KB refills leave ~24 KB in m_noGcSmallRemaining (< 28 KB)
+        //     and ~21 KB unused in context, so the 5th 28 KB allocation needs only ~7 KB more;
+        //  2. [32 KB, 85 KB) medium/pinned objects after a 64 KB small refill within 96 KB (~36.8 KB left < 60 KB before refund);
+        //  3. Advancing across a 2 MB region tail so retiring the span refunds unused context bytes.
+        RunOnThread(() =>
+        {
+            for (int i = 0; i < 256; i++)
+            {
+                t_sink = new byte[24 * 1024];
+            }
+
+            StartRegion(96 * 1024);
+            t_sink = new byte[16];
+            t_sink = GC.AllocateArray<byte>(60_000, pinned: true);
+            Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+            GC.EndNoGCRegion();
+
+            for (int step = 0; step < 48; step++)
+            {
+                StartRegion(148 * 1024);
+                for (int j = 0; j < 5; j++)
+                {
+                    t_sink = new byte[28_000];
+                }
+
+                Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+                GC.EndNoGCRegion();
+
+                StartRegion(96 * 1024);
+                t_sink = new byte[16];
+                t_sink = new byte[60 * 1024];
+                Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+                GC.EndNoGCRegion();
+            }
+
+            t_sink = null;
+        });
+    }
+
+    // Concurrent allocations that each pass the entry check and together exceed the allowance must make EndNoGCRegion fail
+    // even when no further allocation runs before EndNoGCRegion; withheld callback bytes still count toward the total allowance.
+    private static void ConcurrentOverrunDetectedOnEnd()
+    {
+        StartRegion(8L * MB, 4L * MB);
+        var keep = new byte[2][];
+        using (var barrier = new Barrier(2))
+        {
+            RunOnThreads(2, t =>
+            {
+                barrier.SignalAndWait();
+                keep[t] = new byte[3 * MB];
+            });
+        }
+
+        Assert.Throws<InvalidOperationException>(() => GC.EndNoGCRegion());
+        Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.KeepAlive(keep);
+
+        // Exceeding only the callback threshold concurrently (6 MB > 4 MB threshold, <= 8.4 MB LOH allowance) still succeeds on End.
+        StartRegion(10L * MB, 8L * MB);
+        int callbackCount = 0;
+        GC.RegisterNoGCRegionCallback(4L * MB, () => Interlocked.Increment(ref callbackCount));
+        using (var barrier = new Barrier(2))
+        {
+            RunOnThreads(2, t =>
+            {
+                barrier.SignalAndWait();
+                keep[t] = new byte[3 * MB];
+            });
+        }
+
+        GC.EndNoGCRegion();
+        GC.KeepAlive(keep);
+        GC.KeepAlive(callbackCount);
+    }
+
+    // With lohSize omitted, the staged reserve covers both small and large allowances and cannot be drained by concurrent
+    // allocators before Start activates the region.
+    private static void ReserveCoversOmittedLohSplitUnderConcurrentChurn()
+    {
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+        bool stopChurn = false;
+        var churners = new Thread[4];
+        for (int i = 0; i < churners.Length; i++)
+        {
+            int t = i;
+            churners[i] = new Thread(() =>
+            {
+                var rnd = new Random(100 + t);
+                while (!Volatile.Read(ref stopChurn))
+                {
+                    // Pause before NOGC_ACTIVE so churn happens while Start commits the reserve, without spending the active allowance.
+                    if (GCSettings.LatencyMode == GCLatencyMode.NoGCRegion)
+                    {
+                        break;
+                    }
+
+                    byte[] b = new byte[rnd.Next(64, 512)];
+                    t_sink = b;
+                }
+
+                t_sink = null;
+            });
+            churners[i].Start();
+        }
+
+        StartRegion(32L * MB);
+        Volatile.Write(ref stopChurn, true);
+        foreach (Thread churner in churners)
+        {
+            churner.Join();
+        }
+
+        int[] before = Counts();
+        long committedBefore = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        var keep = new List<object>(300);
+        Churn(24L * MB, new Random(29));
+        for (int i = 0; i < 280; i++)
+        {
+            keep.Add(new byte[100 * 1024]);
+        }
+
+        long committedAfter = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        int[] after = Counts();
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.EndNoGCRegion();
+        AssertSameCounts(before, after, nameof(ReserveCoversOmittedLohSplitUnderConcurrentChurn));
+        // Only the partially-committed regions left by the 4 churners (at most 4 * 2 MB) can top up their commit;
+        // without the 2x reserve and private staging, 52 MB of mixed allocations on a 32 MB region would commit ~20+ MB.
+        Assert.True(committedAfter - committedBefore <= 8L * MB,
+            $"unexpected commit growth during region: {committedBefore} -> {committedAfter} (+{committedAfter - committedBefore})");
         GC.KeepAlive(keep);
     }
 

@@ -967,6 +967,8 @@ struct AllocStats
     size_t lastAllocRecordUsec;
     // in byte/microsecond, same as MB/sec
     size_t regularAllocRate;
+    // the no-GC region sequence that charged the current small allocation context, or 0
+    uint64_t noGcChargedSeq;
 } t_allocStats;
 
 void SatoriAllocator::UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext* context)
@@ -1036,10 +1038,79 @@ FORCEINLINE bool SatoriAllocator::GatedThreadLocalCollectAndRetry(SatoriRegion* 
     return ThreadLocalCollectAndRetry(region, allocBytes, size, trigger);
 }
 
+// Objects in [LARGE_OBJECT_THRESHOLD, m_lohThreshold) and small pinned objects bypass AllocRegular, while an earlier small
+// refill on this thread may still hold up to 64 KB of the small allowance unused in [alloc_ptr, alloc_limit). Close the
+// context and return those unused bytes before deciding that the small allowance ran out.
+NOINLINE void SatoriAllocator::RefundUnusedSmallContextForNoGc(SatoriAllocationContext* context)
+{
+    SatoriRecycler* recycler = m_heap->Recycler();
+    if (!recycler->IsNoGcRegionActive() || t_allocStats.noGcChargedSeq != recycler->NoGcSequence())
+    {
+        return;
+    }
+
+    size_t unused = context->alloc_limit - context->alloc_ptr;
+    SatoriRegion* region = context->RegularRegion();
+    if (region != nullptr)
+    {
+        context->alloc_bytes -= unused;
+        if (region->IsAllocating())
+        {
+            region->StopAllocating((size_t)context->alloc_ptr, (size_t)context->alloc_limit);
+        }
+
+        context->alloc_ptr = context->alloc_limit = nullptr;
+    }
+    else if (context->alloc_ptr != nullptr)
+    {
+        SatoriObject* freeObj = context->FinishAllocFromShared();
+        if (m_regularAllocLock.TryEnter())
+        {
+            if (freeObj->ContainingRegion() == m_regularRegion)
+            {
+                size_t freeSize = freeObj->FreeObjSize();
+                m_regularRegion->SetOccupancy(m_regularRegion->Occupancy() - freeSize);
+                m_regularRegion->ReturnFreeSpace(freeObj, freeSize);
+            }
+
+            m_regularAllocLock.Leave();
+        }
+    }
+
+    if (unused != 0)
+    {
+        recycler->RefundNoGcSmallAllowance(unused, t_allocStats.noGcChargedSeq);
+    }
+
+    t_allocStats.noGcChargedSeq = 0;
+}
+
 SatoriObject* SatoriAllocator::AllocRegular(SatoriAllocationContext* context, size_t size, uint32_t flags)
 {
     // before anything that may trigger a GC or poll, see CheckNoGcAllowance
-    m_heap->Recycler()->CheckNoGcAllowance(size, /* isLarge */ false);
+    SatoriRecycler* recycler = m_heap->Recycler();
+    if (recycler->IsNoGcRegionActive())
+    {
+        // When the current span can extend, or when closing it below refunds its unused bytes to this no-GC region,
+        // only the additional bytes beyond alloc_limit are needed.
+        size_t needed = size;
+        SatoriRegion* attached = context->RegularRegion();
+        if (attached != nullptr)
+        {
+            size_t moreSpace = context->alloc_ptr + size - context->alloc_limit;
+            if (moreSpace <= attached->GetTlgcAllocRemaining() ||
+                t_allocStats.noGcChargedSeq == recycler->NoGcSequence())
+            {
+                needed = moreSpace;
+            }
+        }
+        else if (context->alloc_ptr != nullptr && t_allocStats.noGcChargedSeq == recycler->NoGcSequence())
+        {
+            needed = context->alloc_ptr + size - context->alloc_limit;
+        }
+
+        recycler->CheckNoGcAllowance(needed, /* isLarge */ false);
+    }
 
     // when allocations cross certain thresholds, check if GC should start or help is needed.
     UpdateAllocStatsAndHelpIfNeeded(context);
@@ -1054,8 +1125,22 @@ tryAgain:
         // If was allocating from shared, close the alloc.
         // If we continue from the same shared region, we will return the remainder, once we have the lock.
         // If not we will just leave the free obj unreturned. It is probably too small anyways.
-        SatoriObject* freeObj = context->alloc_ptr != 0 ?
-            context->FinishAllocFromShared() : nullptr;
+        SatoriObject* freeObj = nullptr;
+        if (context->alloc_ptr != 0)
+        {
+            size_t unused = context->alloc_limit - context->alloc_ptr;
+            if (recycler->IsNoGcRegionActive() && t_allocStats.noGcChargedSeq != 0)
+            {
+                if (unused != 0)
+                {
+                    recycler->RefundNoGcSmallAllowance(unused, t_allocStats.noGcChargedSeq);
+                }
+
+                t_allocStats.noGcChargedSeq = 0;
+            }
+
+            freeObj = context->FinishAllocFromShared();
+        }
 
         // TUNING: may be 10 or 50 ? Is it important?
         // we will consider 100+ MB/s as fast-allocating and try getting a non-shared region
@@ -1151,7 +1236,6 @@ tryAgain:
                 }
 
                 // A no-GC region charges a refill in full, and a refill can take more than a small allowance has left.
-                SatoriRecycler* recycler = m_heap->Recycler();
                 if (recycler->IsNoGcRegionActive())
                 {
                     moreSpace = recycler->NoGcSmallRefillLimit(moreSpace, needed);
@@ -1161,16 +1245,21 @@ tryAgain:
                 {
                     context->alloc_limit += moreSpace;
                     context->alloc_bytes += moreSpace;
-                    recycler->ChargeNoGcAllowance(moreSpace, /* isLarge */ false);
 
                     SatoriObject* result = (SatoriObject*)(size_t)context->alloc_ptr;
                     if ((flags & GC_ALLOC_FINALIZE) &&
                         !region->RegisterForFinalization(result))
                     {
+                        t_allocStats.noGcChargedSeq = 0;
                         return nullptr;
                     }
 
                     context->alloc_ptr += size;
+                    if (uint64_t seq = recycler->ChargeNoGcAllowance(moreSpace, /* isLarge */ false))
+                    {
+                        t_allocStats.noGcChargedSeq = seq;
+                    }
+
                     _ASSERTE((size_t)(context->alloc_limit - context->alloc_ptr) < LARGE_OBJECT_SIZE);
                     result->CleanSyncBlock();
                     region->SetIndicesForObject(result, result->Start() + size);
@@ -1188,6 +1277,15 @@ tryAgain:
             // unclaim unused.
             size_t unused = context->alloc_limit - context->alloc_ptr;
             context->alloc_bytes -= unused;
+            if (recycler->IsNoGcRegionActive() && t_allocStats.noGcChargedSeq != 0)
+            {
+                if (unused != 0)
+                {
+                    recycler->RefundNoGcSmallAllowance(unused, t_allocStats.noGcChargedSeq);
+                }
+
+                t_allocStats.noGcChargedSeq = 0;
+            }
 
             bool collectAtTlgcLimit = region->ShouldCollectAtTlgcLimit(context->alloc_bytes);
 
@@ -1364,6 +1462,12 @@ SatoriObject* SatoriAllocator::AllocRegularShared(SatoriAllocationContext* conte
                     }
                 }
 
+                SatoriRecycler* recycler = m_heap->Recycler();
+                if (recycler->IsNoGcRegionActive())
+                {
+                    moreSpace = recycler->NoGcSmallRefillLimit(moreSpace - Satori::MIN_FREE_SIZE, size) + Satori::MIN_FREE_SIZE;
+                }
+
                 // do not zero-initialize just yet, we will do that after leaving the lock.
                 size_t dirtyStart, dirtyEnd;
                 SatoriObject* result = (SatoriObject*)region->AllocateDirty(moreSpace, &dirtyStart, &dirtyEnd);
@@ -1399,11 +1503,13 @@ SatoriObject* SatoriAllocator::AllocRegularShared(SatoriAllocationContext* conte
 
                 context->alloc_ptr = (uint8_t*)result + size;
                 context->alloc_bytes += moreSpace;
-                // at most size + MIN_FREE_SIZE + INDEX_GRANULARITY, so there is nothing to limit
-                m_heap->Recycler()->ChargeNoGcAllowance(moreSpace, /* isLarge */ false);
                 // leave some space at the end for the free object
                 moreSpace -= Satori::MIN_FREE_SIZE;
                 context->alloc_limit = (uint8_t*)result + moreSpace;
+                if (uint64_t seq = recycler->ChargeNoGcAllowance(moreSpace, /* isLarge */ false))
+                {
+                    t_allocStats.noGcChargedSeq = seq;
+                }
 
                 result->CleanSyncBlock();
                 region->SetIndicesForObject(result, result->Start() + size);
@@ -1559,7 +1665,17 @@ SatoriObject* SatoriAllocator::AllocLarge(SatoriAllocationContext* context, size
     }
 
     // before anything that may trigger a GC or poll, see CheckNoGcAllowance
-    m_heap->Recycler()->CheckNoGcAllowance(size, /* isLarge */ size >= m_lohThreshold);
+    bool isLarge = size >= m_lohThreshold;
+    SatoriRecycler* recycler = m_heap->Recycler();
+    if (recycler->NeedsNoGcAllowanceCheck(size, isLarge))
+    {
+        if (!isLarge)
+        {
+            RefundUnusedSmallContextForNoGc(context);
+        }
+
+        recycler->CheckNoGcAllowance(size, isLarge);
+    }
 
     // when allocations cross certain thresholds, check if GC should start or help is needed.
     UpdateAllocStatsAndHelpIfNeeded(context);
@@ -1837,7 +1953,17 @@ SatoriObject* SatoriAllocator::AllocPinned(SatoriAllocationContext* context, siz
     }
 
     // before anything that may trigger a GC or poll, see CheckNoGcAllowance
-    m_heap->Recycler()->CheckNoGcAllowance(size, /* isLarge */ size >= m_lohThreshold);
+    bool isLarge = size >= m_lohThreshold;
+    SatoriRecycler* recycler = m_heap->Recycler();
+    if (recycler->NeedsNoGcAllowanceCheck(size, isLarge))
+    {
+        if (!isLarge)
+        {
+            RefundUnusedSmallContextForNoGc(context);
+        }
+
+        recycler->CheckNoGcAllowance(size, isLarge);
+    }
 
     // when allocations cross certain thresholds, check if GC should start or help is needed.
     // NB: not while holding the lock. This may trigger a GC or do some GC work and, while the lock is held,

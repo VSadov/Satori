@@ -44,12 +44,13 @@
 //  - The start closes admission to new collections, lets the ones that were admitted earlier finish, and confirms in a pause that
 //    none is running. (see WaitForCollectionsToDrain) In that pause it also makes the next GC a full GC, and lets the barrier skip cards.
 //    (see SkipCardsUntilFullGc)
-//  - Memory for the regions that the allowances need is committed at the start and parked in the region cache, over its cap.
-//    (see SatoriAllocator::TryParkCommittedRegions) Huge objects commit their memory when they are allocated, as always.
-//    Running out of the parked regions does not end the region, the allocator commits memory on demand, as always.
+//  - Memory for the regions that the allowances need is committed at the start, staged privately while the state is ENTERING, and
+//    published to the region cache once the region is ACTIVE. (see SatoriAllocator::TryStageCommittedRegions) Huge objects commit
+//    their memory when they are allocated, as always. Running out of the parked regions does not end the region, the allocator
+//    commits memory on demand, as always.
 //  - Allocations are charged to the allowances of small and large objects at the entries of the allocation slow paths.
-//    (see CheckNoGcAllowance, ChargeNoGcAllowance) The region ends early when an allowance runs out, or when a collection is forced.
-//    Ending early only reopens admission. The usual triggers decide whether a GC follows.
+//    (see CheckNoGcAllowance, ChargeNoGcAllowance) The region ends early when an allowance runs out, or when a collection is forced;
+//    EndNoGcRegion also reconciles any concurrent overrun. Ending early only reopens admission. The usual triggers decide whether a GC follows.
 //
 // Deliberate differences from the stock GC:
 //  - The start suspends the runtime only to confirm that no collection runs and to switch the barrier. It collects nothing, and the collection
@@ -73,6 +74,7 @@ void SatoriRecycler::InitializeNoGc()
 {
     m_noGcState = NOGC_NONE;
     m_noGcLock.Initialize();
+    m_noGcSequence = 0;
     m_noGcEndStatus = end_no_gc_success;
     m_noGcSmallAllowance = m_noGcLargeAllowance = 0;
     m_noGcSmallWithheld = m_noGcLargeWithheld = 0;
@@ -83,9 +85,9 @@ void SatoriRecycler::InitializeNoGc()
 
 // The regions are new to the cache: a request that asks for memory to be committed does not take from it. (see GetRegionCore)
 // A claim prefers the free granules that are committed in full, so memory that is committed already is used before anything new is.
-// The regions are spread over the shards of the cache, so that the threads on different processors find them in their own shards.
-// On failure, what was added stays in the cache, and the caller trims the cache back to its cap.
-bool SatoriAllocator::TryParkCommittedRegions(size_t count)
+// Staged privately while the state is ENTERING, so that threads allocating concurrently before the region is ACTIVE cannot drain
+// the reserve uncharged; published across the shards of the cache once the region is ACTIVE.
+bool SatoriAllocator::TryStageCommittedRegions(size_t count, SatoriRegionQueue* staging)
 {
     for (size_t i = 0; i < count; i++)
     {
@@ -98,13 +100,40 @@ bool SatoriAllocator::TryParkCommittedRegions(size_t count)
         // as ReturnRegion expects
         _ASSERTE(region->CommittedEnd() == region->End());
         _ASSERTE(region->Generation() == -1 && !region->IsAttachedToAllocatingOwner());
-
-        // The count is ahead of the queue, so a pop never takes the count below 0.
-        Interlocked::Increment(&m_regionCacheCount);
-        m_regionCache->PushToShard(i, region);
+        staging->Push(region);
     }
 
     return true;
+}
+
+void SatoriAllocator::PublishStagedRegions(SatoriRegionQueue* staging)
+{
+    size_t count = staging->Count();
+    if (count == 0)
+    {
+        return;
+    }
+
+    // The count is ahead of the queue, so a pop never takes the count below 0.
+    Interlocked::ExchangeAddPtr(&m_regionCacheCount, count);
+    SatoriShardedRegionQueue::Batch batch(m_regionCache, /* prepend */ true);
+    while (SatoriRegion* region = staging->TryPopUnsafe())
+    {
+        batch.Push(region);
+    }
+
+    staging->ResetAfterUnsafeDrain();
+    m_regionCache->Prepend(&batch);
+}
+
+void SatoriAllocator::FreeStagedRegions(SatoriRegionQueue* staging)
+{
+    while (SatoriRegion* region = staging->TryPopUnsafe())
+    {
+        FreeToBitmap(region);
+    }
+
+    staging->ResetAfterUnsafeDrain();
 }
 
 // TryCacheRegion keeps the regions that come back meanwhile out of the cache while it is over its cap.
@@ -186,17 +215,14 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     // while m_noGcSmallRemaining still gets one pacing quantum so incidental runtime allocations do not end the region.
     size_t smallInitial = smallAllowance != 0 ? smallAllowance : Satori::PACE_BUDGET;
 
-    // Small and large objects share the region cache, so omitting lohSize does not double the reserve;
-    // one extra region covers the split between the two kinds.
-    size_t regions = lohSizeKnown ?
-        NoGcRegionsForAllowance(smallInitial) + NoGcRegionsForAllowance(largeAllowance) :
-        NoGcRegionsForAllowance(smallInitial) + 1;
+    size_t regions = NoGcRegionsForAllowance(smallInitial) + NoGcRegionsForAllowance(largeAllowance);
     if (regions > physicalLimit / Satori::REGION_SIZE_GRANULARITY)
     {
         m_noGcLock.Leave();
         return start_no_gc_no_memory;
     }
 
+    SatoriRegionQueue stagedReserve(QueueKind::Allocator);
     bool collected = false;
     int pauses = 0;
     while (true)
@@ -211,13 +237,13 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         m_trimmer.SetStopSuggested();
         m_trimmer.WaitForStop();
 
-        if (m_heap->Allocator()->TryParkCommittedRegions(regions))
+        if (m_heap->Allocator()->TryStageCommittedRegions(regions, &stagedReserve))
         {
             break;
         }
 
-        // Could not commit. No collection runs and none can start, so the parked regions can be freed into the free granules.
-        m_heap->Allocator()->TrimRegionCacheToCap();
+        // Could not commit. No collection runs and none can start, so the staged regions can be freed into the free granules.
+        m_heap->Allocator()->FreeStagedRegions(&stagedReserve);
         m_trimmer.SetOkToRun();
         Interlocked::Exchange(&m_noGcState, NOGC_NONE);
 
@@ -233,6 +259,7 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         Collect(2, /* force */ true, /* blocking */ true, /* compact */ true, /* aggressive */ true);
     }
 
+    m_noGcSequence++;
     m_noGcSmallAllowance = (int64_t)smallAllowance;
     m_noGcLargeAllowance = (int64_t)largeAllowance;
     m_noGcSmallWithheld = m_noGcLargeWithheld = 0;
@@ -242,8 +269,10 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     m_noGcCallback = nullptr;
     m_noGcEndStatus = end_no_gc_success;
 
-    // publishes the above to the threads that charge (see ChargeNoGcAllowance)
+    // Publishes the above to the threads that charge before any staged region enters the cache, while m_noGcLock keeps
+    // TearDownNoGcRegion out until PublishStagedRegions has spliced all of them in. (see ChargeNoGcAllowance)
     Interlocked::Exchange(&m_noGcState, NOGC_ACTIVE);
+    m_heap->Allocator()->PublishStagedRegions(&stagedReserve);
 
     STRESS_LOG4(LF_GC, LL_INFO10, "Satori: no-GC region started, small %zu, large %zu, %zu regions parked, %d pauses\n",
         smallAllowance, largeAllowance, regions, pauses);
@@ -352,7 +381,7 @@ void SatoriRecycler::TearDownNoGcRegion(int finalState, int status)
 
     if (m_noGcCallback != nullptr)
     {
-        ScheduleNoGcCallback(/* abandoned */ true);
+        ScheduleNoGcCallback(/* abandoned */ status != end_no_gc_alloc_exceeded);
     }
 
     // What is left of the reserve. No collection runs, so no thread scans a stack. (see SatoriAllocator::FreeToBitmap)
@@ -376,8 +405,15 @@ int SatoriRecycler::EndNoGcRegion()
     switch (m_noGcState)
     {
     case NOGC_ACTIVE:
-        TearDownNoGcRegion(NOGC_NONE, end_no_gc_success);
-        return end_no_gc_success;
+    {
+        // Concurrent threads can each pass CheckNoGcAllowance and overshoot before EndNoGcRegion is called.
+        bool exceeded =
+            VolatileLoad(&m_noGcSmallRemaining) + m_noGcSmallWithheld < 0 ||
+            VolatileLoad(&m_noGcLargeRemaining) + m_noGcLargeWithheld < 0;
+        int status = exceeded ? end_no_gc_alloc_exceeded : end_no_gc_success;
+        TearDownNoGcRegion(NOGC_NONE, status);
+        return status;
+    }
     case NOGC_ENDED_EARLY:
     {
         // reported once, the next call finds no region
