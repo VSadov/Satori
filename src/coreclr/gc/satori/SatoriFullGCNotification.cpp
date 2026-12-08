@@ -46,7 +46,8 @@
 //  - huge objects, which are allocated directly in Gen2 and start a Gen2 when they add up to the trigger in MaybeTriggerGC.
 // The budget is checked where MaybeTriggerGC checks it, before a GC that the check may start, and not while a GC runs.
 // A Gen2 that is not induced and starts with no approach pending signals one before it marks anything. That gives the app
-// no time, but every such Gen2 is announced. Induced Gen2s are not announced, same as in the stock GC.
+// no time, but every such Gen2 is announced. Induced Gen2s are not announced, same as in the stock GC, but still take
+// m_fgnLock at start so an in-flight budget notification is published before marking can begin.
 //
 // Complete is signaled at the end of the blocking phase of a Gen2, induced or not, if an approach is pending.
 // A Gen2 with no approach pending completes nothing.
@@ -145,7 +146,8 @@ int SatoriRecycler::WaitForFullGCEvent(GCEvent* event, int millisecondsTimeout)
 // Called by MaybeTriggerGC, when someone is registered.
 // The caller is in the cooperative mode, so no blocking phase can run until it returns, and the heuristics that the check
 // reads, which change only in blocking phases, are stable here. A GC can start meanwhile though, possibly an induced Gen2,
-// and that GC is not what the check is about. Thus the approach is signaled only if no GC is running then.
+// and that GC is not what the check is about. Checking m_gcState under m_fgnLock pairs with NotifyFullGCStart: either this
+// signal is published before a Gen2 can mark anything, or it sees the GC in progress and is dropped.
 NOINLINE
 void SatoriRecycler::CheckFullGCApproach()
 {
@@ -162,6 +164,9 @@ void SatoriRecycler::CheckFullGCApproach()
     {
         SatoriLockHolder holder(&m_fgnLock);
         signaled = m_gcState == GC_STATE_NONE &&
+            m_fgnPercent != 0 &&
+            !m_fgnApproachPending &&
+            IsFullGCApproaching(m_fgnPercent) &&
             TrySignalFullGCApproachLocked();
     }
 
@@ -208,18 +213,16 @@ bool SatoriRecycler::TrySignalFullGCApproachLocked()
     return true;
 }
 
-// Called by TryStartGC for a Gen2 that is not induced, before anything is marked.
-void SatoriRecycler::SignalFullGCApproachAtGcStart()
+// Called by TryStartGC when a Gen2 is claimed, before helpers are enabled or a blocking Gen2 suspends the EE.
+// Taking m_fgnLock waits out an approach signal that saw GC_STATE_NONE in CheckFullGCApproach, so even an
+// induced concurrent Gen2 cannot start marking before that signal is published. A Gen2 that is not induced
+// also signals an approach of its own if none is pending yet.
+void SatoriRecycler::NotifyFullGCStart()
 {
-    if (VolatileLoadWithoutBarrier(&m_fgnApproachPending))
-    {
-        return;
-    }
-
     bool signaled;
     {
         SatoriLockHolder holder(&m_fgnLock);
-        signaled = TrySignalFullGCApproachLocked();
+        signaled = !m_isInduced && TrySignalFullGCApproachLocked();
     }
 
     if (signaled)

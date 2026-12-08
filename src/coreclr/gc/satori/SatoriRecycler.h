@@ -831,7 +831,7 @@ private:
     void CheckFullGCApproach();
     bool IsFullGCApproaching(uint32_t percent);
     bool TrySignalFullGCApproachLocked();
-    void SignalFullGCApproachAtGcStart();
+    void NotifyFullGCStart();
     void SignalFullGCComplete();
     int WaitForFullGCEvent(GCEvent* event, int millisecondsTimeout);
 

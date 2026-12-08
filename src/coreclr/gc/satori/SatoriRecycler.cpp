@@ -866,10 +866,11 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
                       reason == gc_reason::reason_induced_aggressive;
         FIRE_EVENT(GCTriggered, (uint32_t)reason);
 
-        // A full GC notification for a Gen2 that the budget check did not announce. It must come before anything is marked.
-        if (generation == 2 && !m_isInduced && VolatileLoadWithoutBarrier(&m_fgnPercent) != 0)
+        // Order a Gen2 start after any in-flight budget notification, and announce a Gen2 that is not induced
+        // if the budget check did not announce it already. Must run before anything can be marked.
+        if (generation == 2 && VolatileLoad(&m_fgnPercent) != 0)
         {
-            SignalFullGCApproachAtGcStart();
+            NotifyFullGCStart();
         }
 
         m_trimmer.SetStopSuggested();

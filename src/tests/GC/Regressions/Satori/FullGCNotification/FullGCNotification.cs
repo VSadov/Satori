@@ -109,8 +109,10 @@ public static class FullGCNotification
     }
 
     // The usage that the documentation suggests: a listener drops caches when notified and then induces the GC itself.
-    [ConditionalFact(typeof(FullGCNotification), nameof(IsSatori))]
-    public static void ListenerDropsCacheAndCollects()
+    [ConditionalTheory(typeof(FullGCNotification), nameof(IsSatori))]
+    [InlineData(true)]
+    [InlineData(false)]
+    public static void ListenerDropsCacheAndCollects(bool blocking)
     {
         GC.Collect();
         WeakReference cache = CreateCache();
@@ -128,7 +130,7 @@ public static class FullGCNotification
             {
                 s_cache = null;
                 gen2AtApproach = GC.CollectionCount(2);
-                GC.Collect();
+                GC.Collect(2, GCCollectionMode.Forced, blocking: blocking);
                 complete = GC.WaitForFullGCComplete(TimeoutMs);
                 gen2AtComplete = GC.CollectionCount(2);
                 cacheAlive = cache.IsAlive;
@@ -155,6 +157,93 @@ public static class FullGCNotification
         if (IsPreciseStackScan)
         {
             Assert.False(cacheAlive, "The cache dropped at the approach survived the full GC.");
+        }
+    }
+
+    // An induced concurrent Gen2 orders its start against an in-flight budget notification: either the approach is
+    // published before that Gen2 starts, or it is dropped and never appears mid-Gen2.
+    [ConditionalFact(typeof(FullGCNotification), nameof(IsGen2OnlySatori))]
+    public static void InducedConcurrentFullGCOrdersAgainstApproach()
+    {
+        Node graph = CreateLiveGraph();
+        using AutoResetEvent startRound = new AutoResetEvent(false);
+        using AutoResetEvent roundParked = new AutoResetEvent(false);
+        int state = 0; // 0: parked, 1: allocating, 2: exit
+
+        Thread allocator = new Thread(() =>
+        {
+            while (true)
+            {
+                startRound.WaitOne();
+                if (Volatile.Read(ref state) == 2)
+                {
+                    return;
+                }
+
+                while (Volatile.Read(ref state) == 1)
+                {
+                    AllocateGarbage();
+                }
+
+                roundParked.Set();
+            }
+        })
+        {
+            IsBackground = true
+        };
+
+        allocator.Start();
+        try
+        {
+            for (int round = 0; round < 16; round++)
+            {
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+                int gen2Before = GC.CollectionCount(2);
+                GC.RegisterForFullGCNotification(99, 99);
+                try
+                {
+                    Volatile.Write(ref state, 1);
+                    startRound.Set();
+                    Thread.SpinWait(500 << (round & 3));
+
+                    GC.Collect(2, GCCollectionMode.Forced, blocking: false);
+                    GCNotificationStatus approachAfterStart = GC.WaitForFullGCApproach(0);
+                    int gen2AfterStart = GC.CollectionCount(2);
+
+                    Volatile.Write(ref state, 0);
+                    Assert.True(roundParked.WaitOne(TimeoutMs), "The allocator did not park.");
+
+                    if (gen2AfterStart == gen2Before &&
+                        GC.CollectionCount(2) == gen2Before &&
+                        approachAfterStart == GCNotificationStatus.Timeout)
+                    {
+                        Assert.Equal(GCNotificationStatus.Timeout, GC.WaitForFullGCApproach(0));
+                        long deadline = Environment.TickCount64 + TimeoutMs;
+                        while (GC.CollectionCount(2) == gen2Before)
+                        {
+                            Assert.True(Environment.TickCount64 < deadline, "The concurrent full GC did not complete.");
+                            GC.Collect(2, GCCollectionMode.Forced, blocking: false);
+                            Thread.Yield();
+                        }
+
+                        if (GC.CollectionCount(2) == gen2Before + 1)
+                        {
+                            Assert.Equal(GCNotificationStatus.Timeout, GC.WaitForFullGCComplete(0));
+                        }
+                    }
+                }
+                finally
+                {
+                    GC.CancelFullGCNotification();
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref state, 2);
+            startRound.Set();
+            Assert.True(allocator.Join(TimeoutMs), "The allocator did not exit.");
+            GC.KeepAlive(graph);
         }
     }
 
@@ -287,5 +376,23 @@ public static class FullGCNotification
         object root = new byte[100];
         tracker.Target = root;
         return root;
+    }
+
+    // Exceeds Satori's 1 MB Release concurrent-marking threshold so non-blocking Gen2 collections run concurrently.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Node CreateLiveGraph()
+    {
+        Node head = new Node();
+        for (int i = 1; i < 65_536; i++)
+        {
+            head = new Node { Next = head };
+        }
+
+        return head;
+    }
+
+    private sealed class Node
+    {
+        public Node? Next;
     }
 }
