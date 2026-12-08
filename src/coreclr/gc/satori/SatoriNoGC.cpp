@@ -443,20 +443,6 @@ int SatoriRecycler::EndNoGcRegion()
     }
 }
 
-// A forced collection ends the region, same as in the stock GC. The caller is in the cooperative mode.
-void SatoriRecycler::EndNoGcRegionForForcedCollection()
-{
-    EnterNoGcLockCooperative();
-
-    // With the lock, ENTERING and ENDING have resolved, and there may be no region any more.
-    if (m_noGcState == NOGC_ACTIVE)
-    {
-        TearDownNoGcRegion(NOGC_ENDED_EARLY, end_no_gc_induced, /* callbackDue */ false);
-    }
-
-    m_noGcLock.Leave();
-}
-
 // An allowance ran out at the entry of an allocation slow path, which is a GC-safe point. (see CheckNoGcAllowance)
 // The part of the allowances that was withheld for the callback is given back, and the callback is due.
 // If that is not enough, the region ends early. The allocation proceeds either way.

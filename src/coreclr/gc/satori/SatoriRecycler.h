@@ -976,7 +976,6 @@ private:
     int WaitForCollectionsToDrain();
     void SkipCardsUntilFullGc();
     void TearDownNoGcRegion(int finalState, int status, bool callbackDue);
-    void EndNoGcRegionForForcedCollection();
     void ScheduleNoGcCallback(bool abandoned);
     void ScheduleFinalizerWork(FinalizerWorkItem* item);
 

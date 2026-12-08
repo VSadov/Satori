@@ -1941,12 +1941,24 @@ void SatoriRecycler::CollectForced(int generation, bool blocking, bool compact, 
             break;
         }
 
-        // Checked on every pass: a region that starts meanwhile makes TryStartGC refuse, and the next pass sees the region.
+        // A blocking request retries if a region starts between this check and TryStartGC.
         // A low-memory request holds m_noGcLock, so no region starts meanwhile. (see Collect)
         if (NoGcBlocksCollections())
         {
-            // Same as the stock GC: a forced collection ends a no-GC region.
-            EndNoGcRegionForForcedCollection();
+            EnterNoGcLockCooperative();
+
+            // While we waited for the lock, a collection could satisfy the request and a new region could start.
+            bool completed = requestsCompleted();
+            if (!completed && IsNoGcRegionActive())
+            {
+                TearDownNoGcRegion(NOGC_ENDED_EARLY, end_no_gc_induced, /* callbackDue */ false);
+            }
+
+            m_noGcLock.Leave();
+            if (completed)
+            {
+                break;
+            }
         }
 
         TryStartGC(generation, reason);
