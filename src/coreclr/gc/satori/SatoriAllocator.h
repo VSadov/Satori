@@ -30,6 +30,7 @@
 #include "common.h"
 #include "../gc.h"
 #include "SatoriUtil.h"
+#include "ThreadLocalCollection.h"
 
 #include "SatoriRegionQueue.h"
 
@@ -69,6 +70,11 @@ public:
     // Only where no thread scans a stack: in the trimmer, or in a trim on request after the GC has marked.
     void DrainRegionCache();
 
+    // For a no-GC region: adds `count` regions, committed in full, to the region cache, over its cap. (see SatoriRecycler::StartNoGcRegion)
+    bool TryParkCommittedRegions(size_t count);
+    // Frees what the cache holds over its cap into the free granules. Only while no GC can run. (see FreeToBitmap)
+    void TrimRegionCacheToCap();
+
     size_t GetTotalAllocatedBytes();
     size_t GetTotalAllocatedBytesPrecise();
     void PublishAllocatedBytesOnThreadExit(SatoriAllocationContext* context);
@@ -103,6 +109,10 @@ private:
     SatoriRegion* m_onHeapRegion;
 
     int m_smallAllocatedBytesCounterCount;
+
+    // Objects of this size and larger are on the LOH to the callers of the GC, whatever the region they are in.
+    // A no-GC region charges them to its allowance for large objects. (see OnLargeOrPinnedAllocated)
+    size_t m_lohThreshold;
 
     // the allocation tick event was enabled when last checked. (see IsAllocationTickEnabled)
     volatile bool m_allocationTickWasEnabled;
@@ -192,6 +202,7 @@ private:
     static void MaybeFireAllocationTick(AllocatedBytesCounter* counter, size_t total, AllocationTickKind kind, SatoriObject* obj, size_t size);
 
     void UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext * context);
+    bool GatedThreadLocalCollectAndRetry(SatoriRegion* region, size_t allocBytes, size_t size, ThreadLocalCollectionTrigger trigger);
     SatoriObject* AllocRegular(SatoriAllocationContext* context, size_t size, uint32_t flags);
     SatoriObject* AllocRegularShared(SatoriAllocationContext* context, size_t size, uint32_t flags);
     SatoriObject* AllocLarge(SatoriAllocationContext* context, size_t size, uint32_t flags);

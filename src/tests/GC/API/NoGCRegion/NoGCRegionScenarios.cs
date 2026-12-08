@@ -1,0 +1,758 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using TestLibrary;
+using Xunit;
+
+// No-GC regions: no collection of any kind within the allowances, early ends, forced collections, the reserve,
+// races of the start with collections, the first collection after a region, callbacks and the finalizer.
+public class NoGCRegionScenarios
+{
+    private const int MB = 1024 * 1024;
+
+    // Set by the projects that run the scenarios in other GC configurations. They skip the slowest scenario and run the timed ones shorter.
+    private static readonly bool s_quick = Environment.GetEnvironmentVariable("NoGCRegionScenarios_Quick") == "1";
+
+    [ThreadStatic]
+    private static object t_sink;
+
+    [SkipOnCoreClr("This test is not compatible with GC stress.", RuntimeTestModes.AnyGCStress)]
+    [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
+    public static int TestEntryPoint()
+    {
+        var scenarios = new List<(string Name, Action Run)>
+        {
+            (nameof(NoCollectionsWithinAllowance), NoCollectionsWithinAllowance),
+            (nameof(HugeObjectWithinAllowance), HugeObjectWithinAllowance),
+            (nameof(SmallAllowanceExceeded), SmallAllowanceExceeded),
+            (nameof(LargeAllowanceExceeded), LargeAllowanceExceeded),
+            (nameof(LohEqualTotalSize), LohEqualTotalSize),
+            (nameof(ForcedCollectEndsRegion), ForcedCollectEndsRegion),
+            (nameof(OptimizedCollectKeepsRegion), OptimizedCollectKeepsRegion),
+            (nameof(LatencyModesRoundTripAcrossRegion), LatencyModesRoundTripAcrossRegion),
+            (nameof(ManyThreadsShareReserve), ManyThreadsShareReserve),
+            (nameof(NestedStartAbandonsCallback), NestedStartAbandonsCallback),
+            (nameof(FullCollectionAfterRegion), FullCollectionAfterRegion),
+            (nameof(YoungRefsIntoOldSurvive), YoungRefsIntoOldSurvive),
+            (nameof(FinalizerOverflowEndsRegion), FinalizerOverflowEndsRegion),
+            (nameof(StartRacesCollections), StartRacesCollections),
+            (nameof(ConcurrentStress), ConcurrentStress),
+        };
+
+        if (!s_quick)
+        {
+            scenarios.Add((nameof(RegionSurvivesIdleTrimmer), RegionSurvivesIdleTrimmer));
+        }
+
+        foreach ((string name, Action run) in scenarios)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            try
+            {
+                run();
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"{name} FAILED: {e}");
+                return 101;
+            }
+
+            Console.WriteLine($"{name} passed in {sw.ElapsedMilliseconds} ms");
+        }
+
+        return 100;
+    }
+
+    private static int[] Counts() => new[] { GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2) };
+
+    private static void AssertSameCounts(int[] before, int[] after, string what)
+    {
+        Assert.True(before[0] == after[0] && before[1] == after[1] && before[2] == after[2],
+            $"{what}: the collection counts changed from {string.Join("/", before)} to {string.Join("/", after)}");
+    }
+
+    private static void StartRegion(long totalSize, long lohSize = -1)
+    {
+        bool started = lohSize < 0 ? GC.TryStartNoGCRegion(totalSize) : GC.TryStartNoGCRegion(totalSize, lohSize);
+        Assert.True(started, $"TryStartNoGCRegion({totalSize}, {lohSize}) failed");
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+    }
+
+    // Allocates about `bytes` in small arrays, and keeps one in `keepEvery` alive in `keep`, if given.
+    private static void Churn(long bytes, Random rnd, List<object> keep = null, int keepEvery = 100)
+    {
+        long allocated = 0;
+        for (int i = 1; allocated < bytes; i++)
+        {
+            byte[] a = new byte[rnd.Next(0, 488)];
+            allocated += a.Length + 24;
+            t_sink = a;
+            if (keep != null && i % keepEvery == 0)
+            {
+                keep.Add(a);
+            }
+        }
+
+        t_sink = null;
+    }
+
+    private static void RunOnThreads(int count, Action<int> body)
+    {
+        var threads = new Thread[count];
+        for (int i = 0; i < count; i++)
+        {
+            int t = i;
+            threads[i] = new Thread(() => body(t));
+            threads[i].Start();
+        }
+
+        foreach (Thread thread in threads)
+        {
+            thread.Join();
+        }
+    }
+
+    private static void NoCollectionsWithinAllowance()
+    {
+        const int Threads = 8;
+
+        // Without a region, the same churn collects (at least thread-locally, where that is enabled).
+        int[] before = Counts();
+        RunOnThreads(Threads, t => Churn(16L * MB, new Random(t)));
+        Console.WriteLine($"  without a region: {string.Join("/", before)} -> {string.Join("/", Counts())}");
+
+        StartRegion(256L * MB, 64L * MB);
+        before = Counts();
+        var kept = new List<object>[Threads];
+        RunOnThreads(Threads, t =>
+        {
+            var keep = new List<object>();
+            Churn(16L * MB, new Random(t), keep);
+            for (int i = 0; i < 4; i++)
+            {
+                keep.Add(new byte[100 * 1024]);
+            }
+
+            kept[t] = keep;
+        });
+
+        int[] after = Counts();
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.EndNoGCRegion();
+        AssertSameCounts(before, after, nameof(NoCollectionsWithinAllowance));
+        GC.KeepAlive(kept);
+    }
+
+    private static void HugeObjectWithinAllowance()
+    {
+        StartRegion(64L * MB, 48L * MB);
+        int[] before = Counts();
+        var keep = new List<byte[]> { new byte[16 * MB] };
+        for (int i = 0; i < 6; i++)
+        {
+            keep.Add(new byte[4 * MB]);
+        }
+
+        int[] after = Counts();
+        GC.EndNoGCRegion();
+        AssertSameCounts(before, after, nameof(HugeObjectWithinAllowance));
+        GC.KeepAlive(keep);
+    }
+
+    private static void SmallAllowanceExceeded()
+    {
+        StartRegion(1L * MB);
+        Churn(64L * MB, new Random(3));
+        Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        Assert.Throws<InvalidOperationException>(() => GC.EndNoGCRegion());
+
+        StartRegion(16L * MB);
+        GC.EndNoGCRegion();
+    }
+
+    private static void LargeAllowanceExceeded()
+    {
+        StartRegion(64L * MB, 1L * MB);
+        var keep = new List<byte[]>();
+        for (int i = 0; i < 4; i++)
+        {
+            keep.Add(new byte[1 * MB]);
+        }
+
+        Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        Assert.Throws<InvalidOperationException>(() => GC.EndNoGCRegion());
+        GC.KeepAlive(keep);
+    }
+
+    // With lohSize == totalSize, incidental small allocations (even across an allocation context refill) do not end the region,
+    // and registering a callback still works.
+    private static void LohEqualTotalSize()
+    {
+        StartRegion(4L * MB, 4L * MB);
+        using var callbackFired = new ManualResetEventSlim();
+        GC.RegisterNoGCRegionCallback(2L * MB, callbackFired.Set);
+        Churn(64 * 1024, new Random(17));
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        var keep = new List<byte[]>();
+        for (int i = 0; i < 3; i++)
+        {
+            keep.Add(new byte[1 * MB]);
+        }
+
+        Assert.True(callbackFired.Wait(10_000), "LOH callback did not fire");
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.EndNoGCRegion();
+        GC.KeepAlive(keep);
+    }
+
+    private static void ForcedCollectEndsRegion()
+    {
+        StartRegion(16L * MB);
+        int gen2 = GC.CollectionCount(2);
+        GC.Collect();
+        Assert.True(GC.CollectionCount(2) > gen2, "GC.Collect() did not collect");
+        Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        Assert.Throws<InvalidOperationException>(() => GC.EndNoGCRegion());
+
+        StartRegion(16L * MB);
+        GC.Collect(2, GCCollectionMode.Forced, blocking: false);
+        Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        Assert.Throws<InvalidOperationException>(() => GC.EndNoGCRegion());
+    }
+
+    private static void OptimizedCollectKeepsRegion()
+    {
+        StartRegion(16L * MB);
+        int[] before = Counts();
+        GC.Collect(2, GCCollectionMode.Optimized);
+        GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
+        int[] after = Counts();
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.EndNoGCRegion();
+        AssertSameCounts(before, after, nameof(OptimizedCollectKeepsRegion));
+    }
+
+    private static void LatencyModesRoundTripAcrossRegion()
+    {
+        GCLatencyMode initial = GCSettings.LatencyMode;
+        try
+        {
+            foreach (GCLatencyMode mode in new[] { GCLatencyMode.Batch, GCLatencyMode.Interactive, GCLatencyMode.LowLatency, GCLatencyMode.SustainedLowLatency })
+            {
+                GCSettings.LatencyMode = mode;
+                Assert.Equal(mode, GCSettings.LatencyMode);
+
+                StartRegion(8L * MB);
+                Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+                GC.EndNoGCRegion();
+                Assert.Equal(mode, GCSettings.LatencyMode);
+            }
+        }
+        finally
+        {
+            GCSettings.LatencyMode = initial;
+            Assert.Equal(initial, GCSettings.LatencyMode);
+        }
+    }
+
+    private static void ManyThreadsShareReserve()
+    {
+        StartRegion(64L * MB);
+        int[] before = Counts();
+        RunOnThreads(32, t => Churn(1L * MB, new Random(t)));
+        int[] after = Counts();
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.EndNoGCRegion();
+        AssertSameCounts(before, after, nameof(ManyThreadsShareReserve));
+    }
+
+    private static int s_abandonedCallbacks;
+
+    private static void NestedStartAbandonsCallback()
+    {
+        StartRegion(16L * MB);
+        // leaves about 4 MB of small objects before the callback is due
+        GC.RegisterNoGCRegionCallback(8L * MB, () => Interlocked.Increment(ref s_abandonedCallbacks));
+
+        // Same as the stock GC: a nested start fails and ends the region in progress.
+        Assert.Throws<InvalidOperationException>(() => GC.TryStartNoGCRegion(16L * MB));
+        Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        Assert.Throws<InvalidOperationException>(() => GC.EndNoGCRegion());
+
+        // The finalizer frees the abandoned callback without calling it.
+        GC.WaitForPendingFinalizers();
+        Assert.Equal(0, Volatile.Read(ref s_abandonedCallbacks));
+    }
+
+    private static void FullCollectionAfterRegion()
+    {
+        GC.Collect();
+        int gen2 = GC.CollectionCount(2);
+        StartRegion(16L * MB);
+        Churn(1L * MB, new Random(5));
+        GC.EndNoGCRegion();
+
+        // The first collection after a region is a full collection, whatever was asked for.
+        GC.Collect(1);
+        Assert.True(GC.CollectionCount(2) > gen2, "the first collection after the region was not a full collection");
+    }
+
+    private sealed class Payload
+    {
+        public readonly long Id;
+        public readonly long Check;
+
+        public Payload(long id)
+        {
+            Id = id;
+            Check = Checksum(id);
+        }
+
+        public static long Checksum(long id) => unchecked(id * (long)0x9E3779B97F4A7C15) ^ 0x5DEECE66DL;
+    }
+
+    private sealed class Node
+    {
+        public Node Next;
+        public Payload Payload;
+    }
+
+    private static void AssertPayload(object o, long id, string where)
+    {
+        Payload p = o as Payload;
+        Assert.True(p != null && p.Id == id && p.Check == Payload.Checksum(id), $"{where}: expected the payload {id}");
+    }
+
+    // A region marks no cards for the references from old objects to the ones that it allocates,
+    // so the first collection after it must not rely on cards.
+    private static void YoungRefsIntoOldSurvive()
+    {
+        const int Slots = 1 << 20;
+        const int ListLength = 100_000;
+        const int Threads = 4;
+        const int CopyChunk = 1 << 16;
+
+        object[] direct = new object[Slots];
+        object[] copied = new object[Slots];
+        var nodes = new Node[ListLength];
+        Node head = null;
+        for (int i = ListLength - 1; i >= 0; i--)
+        {
+            head = new Node { Next = head, Payload = new Payload(-i - 1) };
+            nodes[i] = head;
+        }
+
+        // all of the above is old now
+        GC.Collect();
+
+        StartRegion(256L * MB);
+        RunOnThreads(Threads, t =>
+        {
+            for (int i = t; i < Slots; i += Threads)
+            {
+                var p = new Payload(i);
+                if (i % 16 == 0)
+                {
+                    Interlocked.Exchange(ref direct[i], p);
+                }
+                else if (i % 32 == 1)
+                {
+                    Interlocked.CompareExchange(ref direct[i], p, null);
+                }
+                else
+                {
+                    direct[i] = p;
+                }
+            }
+
+            for (int i = t; i < ListLength; i += Threads)
+            {
+                Node old = nodes[i];
+                old.Next = new Node { Next = old.Next, Payload = new Payload(Slots + i) };
+            }
+
+            object[] temp = new object[CopyChunk];
+            int part = Slots / Threads;
+            for (int start = t * part; start < (t + 1) * part; start += CopyChunk)
+            {
+                for (int k = 0; k < CopyChunk; k++)
+                {
+                    temp[k] = new Payload(2L * Slots + start + k);
+                }
+
+                Array.Copy(temp, 0, copied, start, CopyChunk);
+            }
+
+            Array.Clear(temp);
+        });
+
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.EndNoGCRegion();
+
+        GC.Collect(1);
+        Stopwatch sw = Stopwatch.StartNew();
+        var rnd = new Random(11);
+        while (sw.ElapsedMilliseconds < (s_quick ? 1000 : 3000))
+        {
+            Churn(4L * MB, rnd);
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            GC.Collect(1);
+        }
+
+        for (int i = 0; i < Slots; i++)
+        {
+            AssertPayload(direct[i], i, "direct");
+            AssertPayload(copied[i], 2L * Slots + i, "copied");
+        }
+
+        Node node = head;
+        for (int i = 0; i < ListLength; i++)
+        {
+            Assert.True(node != null, $"the list ends early at {i}");
+            AssertPayload(node.Payload, -i - 1, "old node");
+            node = node.Next;
+            Assert.True(node != null, $"the list ends early after {i}");
+            AssertPayload(node.Payload, Slots + i, "new node");
+            node = node.Next;
+        }
+
+        Assert.True(node == null, "the list is too long");
+    }
+
+    private static readonly ManualResetEventSlim s_allowFinalizers = new ManualResetEventSlim(true);
+
+    private sealed class Finalizable
+    {
+        private readonly StrongBox<int> _count;
+
+        public Finalizable(StrongBox<int> count) => _count = count;
+
+        ~Finalizable()
+        {
+            s_allowFinalizers.Wait();
+            Interlocked.Increment(ref _count.Value);
+        }
+    }
+
+    private static void AllocateDeadFinalizables(int count, StrongBox<int> finalized)
+    {
+        // On a thread that exits, so that no stack refers to them, also in the conservative mode.
+        var allocator = new Thread(() =>
+        {
+            for (int i = 0; i < count; i++)
+            {
+                new Finalizable(finalized);
+            }
+        });
+        allocator.Start();
+        allocator.Join();
+    }
+
+    // Fitting in the finalization queue (resized to the release default on Checked builds) keeps the region active;
+    // overflowing the queue forces a full collection to enqueue the rest, ending the region so WaitForPendingFinalizers stays complete.
+    private static void FinalizerOverflowEndsRegion()
+    {
+        const int SmallCount = 100;
+        const int OverflowCount = 10_000;
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+
+        var smallBatch = new StrongBox<int>();
+        s_allowFinalizers.Reset();
+        try
+        {
+            AllocateDeadFinalizables(SmallCount, smallBatch);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+
+            StartRegion(16L * MB);
+            int[] before = Counts();
+            s_allowFinalizers.Set();
+            GC.WaitForPendingFinalizers();
+            int[] after = Counts();
+
+            Assert.True(Volatile.Read(ref smallBatch.Value) >= SmallCount - 5, $"expected ~{SmallCount} finalized, got {smallBatch.Value}");
+            Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+            GC.EndNoGCRegion();
+            AssertSameCounts(before, after, nameof(FinalizerOverflowEndsRegion));
+        }
+        finally
+        {
+            s_allowFinalizers.Set();
+        }
+
+        var overflowBatch = new StrongBox<int>();
+        s_allowFinalizers.Reset();
+        try
+        {
+            AllocateDeadFinalizables(OverflowCount, overflowBatch);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+
+            StartRegion(16L * MB);
+            s_allowFinalizers.Set();
+            GC.WaitForPendingFinalizers();
+
+            Assert.True(Volatile.Read(ref overflowBatch.Value) >= OverflowCount - 16, $"expected ~{OverflowCount} finalized before WaitForPendingFinalizers returned, got {overflowBatch.Value}");
+            Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+            Assert.Throws<InvalidOperationException>(() => GC.EndNoGCRegion());
+        }
+        finally
+        {
+            s_allowFinalizers.Set();
+        }
+    }
+
+    // While other threads keep starting collections, global and thread-local, no collection runs in a region that ends normally.
+    private static void StartRacesCollections()
+    {
+        using var cts = new CancellationTokenSource();
+        var churners = new Thread[8];
+        for (int i = 0; i < churners.Length; i++)
+        {
+            int t = i;
+            churners[i] = new Thread(() =>
+            {
+                var rnd = new Random(t);
+                for (int n = 1; !cts.IsCancellationRequested; n++)
+                {
+                    Churn(256 * 1024, rnd);
+                    if (n % 64 == 0)
+                    {
+                        GC.Collect(2, GCCollectionMode.Optimized);
+                    }
+
+                    Thread.Sleep(1);
+                }
+            });
+            churners[i].Start();
+        }
+
+        int succeeded = 0;
+        int endedEarly = 0;
+        Stopwatch sw = Stopwatch.StartNew();
+        for (int i = 0; sw.ElapsedMilliseconds < (s_quick ? 3000 : 8000); i++)
+        {
+            Assert.True(GC.TryStartNoGCRegion(64L * MB), "TryStartNoGCRegion failed");
+            int[] first = Counts();
+            if (i % 2 == 0)
+            {
+                Thread.Sleep(1);
+            }
+            else
+            {
+                Thread.Yield();
+            }
+
+            int[] second = Counts();
+            try
+            {
+                GC.EndNoGCRegion();
+            }
+            catch (InvalidOperationException)
+            {
+                endedEarly++;
+                continue;
+            }
+
+            succeeded++;
+            AssertSameCounts(first, second, nameof(StartRacesCollections));
+        }
+
+        cts.Cancel();
+        foreach (Thread churner in churners)
+        {
+            churner.Join();
+        }
+
+        Console.WriteLine($"  {succeeded} regions ended normally, {endedEarly} early");
+        Assert.True(succeeded > 0, "no region ended normally");
+    }
+
+    private static int s_callbacks;
+
+    // Regions start and end, with and without callbacks, while threads allocate objects of all sizes, force collections
+    // and read the latency mode. Only the documented exceptions may happen.
+    private static void ConcurrentStress()
+    {
+        using var cts = new CancellationTokenSource();
+        var errors = new ConcurrentQueue<Exception>();
+        var threads = new List<Thread>();
+
+        void Spawn(Action body)
+        {
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    body();
+                }
+                catch (Exception e)
+                {
+                    errors.Enqueue(e);
+                    cts.Cancel();
+                }
+            });
+            thread.Start();
+            threads.Add(thread);
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            int t = i;
+            Spawn(() =>
+            {
+                var rnd = new Random(t);
+                while (!cts.IsCancellationRequested)
+                {
+                    Churn(128 * 1024, rnd);
+                    Thread.Yield();
+                }
+            });
+        }
+
+        Spawn(() =>
+        {
+            var keep = new byte[8][];
+            for (int n = 0; !cts.IsCancellationRequested; n++)
+            {
+                keep[n % keep.Length] = new byte[100 * 1024];
+                Thread.Sleep(1);
+            }
+        });
+
+        Spawn(() =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                t_sink = new byte[8 * MB];
+                Thread.Sleep(20);
+            }
+
+            t_sink = null;
+        });
+
+        Spawn(() =>
+        {
+            var rnd = new Random(42);
+            while (!cts.IsCancellationRequested)
+            {
+                long size = (long)rnd.Next(1, 64) * MB;
+                if (!GC.TryStartNoGCRegion(size))
+                {
+                    continue;
+                }
+
+                if (rnd.Next(2) == 0)
+                {
+                    try
+                    {
+                        GC.RegisterNoGCRegionCallback(rnd.Next(1, (int)size), () => Interlocked.Increment(ref s_callbacks));
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // the region has ended early, or there is not enough of it left
+                    }
+                }
+
+                Thread.Sleep(rnd.Next(0, 5));
+                try
+                {
+                    GC.EndNoGCRegion();
+                }
+                catch (InvalidOperationException)
+                {
+                    // the region has ended early
+                }
+            }
+        });
+
+        Spawn(() =>
+        {
+            var rnd = new Random(7);
+            for (int n = 1; !cts.IsCancellationRequested; n++)
+            {
+                Thread.Sleep(rnd.Next(5, 50));
+                if (n % 16 == 0)
+                {
+                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                }
+                else
+                {
+                    GC.Collect(rnd.Next(0, 3), rnd.Next(2) == 0 ? GCCollectionMode.Forced : GCCollectionMode.Optimized, blocking: rnd.Next(2) == 0);
+                }
+            }
+        });
+
+        Spawn(() =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                GCLatencyMode mode = GCSettings.LatencyMode;
+                if (mode != GCLatencyMode.NoGCRegion)
+                {
+                    try
+                    {
+                        GCSettings.LatencyMode = mode;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // a region has started meanwhile
+                    }
+                }
+
+                Thread.Sleep(0);
+            }
+        });
+
+        cts.CancelAfter(s_quick ? 3000 : 8000);
+        foreach (Thread thread in threads)
+        {
+            thread.Join();
+        }
+
+        // a region that is in progress when the threads stop
+        try
+        {
+            GC.EndNoGCRegion();
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        Console.WriteLine($"  {Volatile.Read(ref s_callbacks)} callbacks");
+        if (!errors.IsEmpty)
+        {
+            throw new AggregateException(errors);
+        }
+    }
+
+    // The idle trimmer drains the region cache of a process that has not collected for a while, and a region does not collect.
+    private static void RegionSurvivesIdleTrimmer()
+    {
+        StartRegion(256L * MB);
+        int[] before = Counts();
+        long committedBefore = GC.GetGCMemoryInfo().TotalCommittedBytes;
+
+        // more than two rounds of the idle trimmer
+        Thread.Sleep(12_000);
+        long committedAfter = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        Churn(200L * MB, new Random(13));
+
+        int[] after = Counts();
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.EndNoGCRegion();
+        AssertSameCounts(before, after, nameof(RegionSurvivesIdleTrimmer));
+        Assert.True(committedAfter >= committedBefore, $"the reserve was decommitted: {committedBefore} -> {committedAfter}");
+    }
+}

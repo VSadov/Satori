@@ -107,9 +107,25 @@ public:
     size_t GetNowMillis();
     size_t GetNowUsecs();
 
-    bool& IsLowLatencyMode();
+    int GetLatencyMode()
+    {
+        return m_latencyMode;
+    }
 
-    void Collect(int generation, bool force, bool blocking, bool compact = false, bool aggressive = false);
+    void SetLatencyMode(int mode)
+    {
+        _ASSERTE(mode >= 0 && mode <= 3);
+        m_latencyMode = mode;
+    }
+
+    bool IsLowLatencyMode()
+    {
+        return m_latencyMode >= 2; // pause_low_latency, pause_sustained_low_latency
+    }
+
+    // A forced collection ends a no-GC region first, unless endsNoGcRegion is false. Then it returns without collecting
+    // while a region blocks collections. (see StartNoGcRegion)
+    void Collect(int generation, bool force, bool blocking, bool compact = false, bool aggressive = false, bool endsNoGcRegion = true);
     int GetCondemnedGeneration();
     int GetRootScanTicket();
     size_t IncrementGen0Count();
@@ -121,6 +137,56 @@ public:
     bool IsBlockingPhase();
     bool IsIncrementalRelocationPause();
     void WaitForTrimmerToStop();
+
+    // No-GC regions. (see StartNoGcRegion)
+    int StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint64_t lohSize, bool disallowFullBlockingGC, uint64_t physicalLimit);
+    int EndNoGcRegion();
+    enable_no_gc_region_callback_status EnableNoGcRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callbackThreshold);
+    // The work items for the finalizer thread, such as the callbacks of no-GC regions. The caller owns them.
+    FinalizerWorkItem* TakeFinalizerWork();
+
+    // Filters and hints, with no ordering. (volatile reads) Where an acquire is needed, the caller loads the state itself.
+    bool NoGcBlocksCollections()
+    {
+        return BlocksCollections(m_noGcState);
+    }
+
+    bool IsNoGcRegionActive()
+    {
+        return m_noGcState == NOGC_ACTIVE;
+    }
+
+    // At the entry of an allocation slow path, before it may trigger a GC or poll for suspension, so it is a GC-safe point.
+    // A hint: OnNoGcAllowanceExhausted checks again under the lock.
+    FORCEINLINE void CheckNoGcAllowance(size_t size, bool isLarge)
+    {
+        if (m_noGcState == NOGC_ACTIVE &&
+            (isLarge ? m_noGcLargeRemaining : m_noGcSmallRemaining) < (int64_t)size)
+        {
+            OnNoGcAllowanceExhausted(size, isLarge);
+        }
+    }
+
+    // Lock-free. Concurrent threads may each pass the entry check and overshoot by a refill or an object.
+    // The next slow-path entry anywhere sees that.
+    FORCEINLINE void ChargeNoGcAllowance(size_t bytes, bool isLarge)
+    {
+        // StartNoGcRegion sets the counters before it publishes NOGC_ACTIVE. No acquire is needed for that:
+        // the interlocked add is ordered after this read, so it cannot apply to the counters from before.
+        if (m_noGcState == NOGC_ACTIVE)
+        {
+            Interlocked::ExchangeAdd64(isLarge ? &m_noGcLargeRemaining : &m_noGcSmallRemaining, -(int64_t)bytes);
+        }
+    }
+
+    // The most that a refill of an allocation context may take while a region is active: what is left of the
+    // small allowance, but never less than `needed`. A refill takes up to 64 KB, more than a small allowance may have.
+    FORCEINLINE size_t NoGcSmallRefillLimit(size_t moreSpace, size_t needed)
+    {
+        int64_t left = m_noGcSmallRemaining;
+        size_t cap = left > 0 ? ALIGN_DOWN((size_t)left, Satori::OBJECT_ALIGNMENT) : 0;
+        return max(needed, min(moreSpace, cap));
+    }
 
     bool ShouldDoConcurrent(int generation);
     void ConcurrentWorkerFn();
@@ -267,6 +333,46 @@ private:
 
     volatile int m_gcState;
 
+    // ---- no-GC regions ---- (see StartNoGcRegion)
+    //
+    // The state changes only under m_noGcLock, with Interlocked::Exchange. ENTERING and ENDING exist only while the lock is held,
+    // so a holder of the lock sees only NONE, ACTIVE or ENDED_EARLY.
+    // No collection, global or thread-local, runs while the state is ACTIVE or ENDING, or while it is ENTERING after the
+    // confirmation pause of StartNoGcRegion. Then m_gcState is GC_STATE_NONE, m_nextGcIsFullGc is true and the barrier
+    // skips cards. (see WaitForCollectionsToDrain)
+    //
+    // No region, or it has ended and EndNoGcRegion has been called.
+    static const int NOGC_NONE = 0;
+    // Collections are blocked; the allowance is not armed yet. Collections admitted earlier drain first.
+    static const int NOGC_ENTERING = 1;
+    // Collections are blocked; allocations are charged to the allowances.
+    static const int NOGC_ACTIVE = 2;
+    // Collections are blocked; allocations are not charged. (the region is being torn down)
+    static const int NOGC_ENDING = 3;
+    // Collections are allowed. EndNoGcRegion reports m_noGcEndStatus, once.
+    static const int NOGC_ENDED_EARLY = 4;
+
+    static bool BlocksCollections(int noGcState)
+    {
+        return noGcState >= NOGC_ENTERING && noGcState <= NOGC_ENDING;
+    }
+
+    volatile int m_noGcState;
+    // The holder may be waiting for a collection to finish or suspending the runtime, so cooperative threads must not
+    // block on it. (see EnterNoGcLockCooperative) Nothing that runs while the runtime is suspended may take it.
+    // Lock order: this lock before the locks of the allocator and of the queues.
+    SatoriLock m_noGcLock;
+    // under m_noGcLock
+    int m_noGcEndStatus;
+    int64_t m_noGcSmallAllowance;
+    int64_t m_noGcLargeAllowance;
+    int64_t m_noGcSmallWithheld;
+    int64_t m_noGcLargeWithheld;
+    NoGCRegionCallbackFinalizerWorkItem* m_noGcCallback;
+
+    // the work items for the finalizer thread (see ScheduleFinalizerWork)
+    FinalizerWorkItem* volatile m_finalizerWork;
+
     // Requests name the earliest GC-start sequence that may satisfy them.
     struct CollectionRequest
     {
@@ -365,7 +471,7 @@ private:
     bool m_forceBlocking;
     // the current GC was forced by GC.Collect or the like, see TryStartGC
     bool m_isInduced;
-    bool m_isLowLatencyMode;
+    volatile int m_latencyMode;
     bool m_promoteAllRegions;
     volatile int m_barrierState;
 
@@ -438,6 +544,12 @@ private:
     int64_t m_timeStampTicksPerMilli;
 
     SatoriGate m_workerGate;
+
+    // What is left of the allowances of a no-GC region. They may go negative. Every allocating thread writes them while a region
+    // is active, so they are on a cache line of their own. (the next field starts a new line)
+    DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)
+    volatile int64_t m_noGcSmallRemaining;
+    volatile int64_t m_noGcLargeRemaining;
 
     // Worker pool coordination state packed into one cache-line-isolated 64-bit word so transitions
     // across counters and gate flags are atomic:
@@ -785,6 +897,17 @@ private:
     void AdjustHeuristics();
     void DeactivateAllocatingRegions();
     void RequestCollection(CollectionRequest* request, size_t requestNumber);
+    static void ToggleWriteBarrier(int barrierState, bool eeSuspended);
+
+    void InitializeNoGc();
+    void EnterNoGcLockCooperative();
+    NOINLINE void OnNoGcAllowanceExhausted(size_t size, bool isLarge);
+    int WaitForCollectionsToDrain();
+    void SkipCardsUntilFullGc();
+    void TearDownNoGcRegion(int finalState, int status);
+    void EndNoGcRegionForForcedCollection();
+    void ScheduleNoGcCallback(bool abandoned);
+    void ScheduleFinalizerWork(FinalizerWorkItem* item);
 
     void IncrementRootScanTicket();
     void IncrementCardScanTicket();

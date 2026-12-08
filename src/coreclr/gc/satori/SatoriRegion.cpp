@@ -1643,6 +1643,11 @@ void SatoriRegion::OnEscapeTrackingEnded(bool outOfSpace)
     }
 }
 
+void SatoriRegion::OnEscapeTrackingSuppressed()
+{
+    t_trackingHistory.tracking = false;
+}
+
 bool SatoriRegion::IsTlgcProductive(size_t allocBytes)
 {
     // Reclaimed occupancy is not a measure of success - reclaimed space may be too fragmented to reuse,

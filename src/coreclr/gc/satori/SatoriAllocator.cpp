@@ -114,6 +114,9 @@ bool SatoriAllocator::Initialize(SatoriHeap* heap)
     int counterCount = (processorCount + Satori::ALLOCATED_BYTES_COUNTER_PROCESSORS - 1) / Satori::ALLOCATED_BYTES_COUNTER_PROCESSORS;
     m_smallAllocatedBytesCounterCount = max(1, min(counterCount, Satori::MAX_ALLOCATED_BYTES_COUNTERS));
 
+    // SatoriGC::Initialize sets the threshold before the heap is created.
+    m_lohThreshold = GCConfig::GetLOHThreshold();
+
     for (int i = 0; i < Satori::MAX_ALLOCATED_BYTES_COUNTERS; i++)
     {
         m_smallAllocatedBytes[i] = {};
@@ -570,6 +573,9 @@ bool SatoriAllocator::TryCacheRegion(SatoriRegion* region)
 //  - The sweep after a GC is done before the next GC scans a stack. (see DrainDeferredSweepQueueConcurrent)
 //  - A GC frees regions in the phases that scan no stacks, with all the helpers out of the phase in between. (see RunWithHelp)
 //  - The trimmer frees the regions from the cache only while no GC marks.
+//  - A no-GC region frees the regions that it parked in the cache only while no GC runs and none can start: at its start, after
+//    its confirmation pause, and when it ends, before it allows collections again. (see SatoriRecycler::StartNoGcRegion)
+//    A thread-local GC scans only its own stack, and only for pointers into its own region. It does not use the region map.
 // What can run while a thread scans a stack does not free a region. A claim commits what the first use of its region needs before it
 // publishes the region, and a claim that fails gives back granules that no thread has seen as a region. (see SatoriPage::FormatClaimed)
 // Checked builds assert that no region is freed into the free granules while a thread scans a stack. (see SatoriPage::FreeRegion)
@@ -845,6 +851,13 @@ void SatoriAllocator::OnLargeOrPinnedAllocated(SatoriAllocationContext* context,
 {
     context->alloc_bytes_uoh += size;
 
+    // A no-GC region charges by the size of the object, not by the region it is in: to the caller of the GC,
+    // an object below the LOH threshold is a small object. Immortal objects are never collected.
+    if (!(flags & GC_ALLOC_IMMORTAL))
+    {
+        m_heap->Recycler()->ChargeNoGcAllowance(size, size >= m_lohThreshold);
+    }
+
     AllocationTickKind kind;
     // immortal objects do not move either, we count them as pinned.
     if (flags & (GC_ALLOC_PINNED_OBJECT_HEAP | GC_ALLOC_IMMORTAL))
@@ -1004,8 +1017,30 @@ void SatoriAllocator::UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext* c
     }
 }
 
+// A no-GC region blocks thread-local collections: the region goes on untracked. Otherwise the same as ThreadLocalCollectAndRetry.
+// A window limit still retries the allocation, an exhausted span does not.
+// Nothing between the check and the collection may poll for suspension: the confirmation pause of a starting no-GC region
+// then sees every collection that passed the check before admission closed. (see SatoriRecycler::WaitForCollectionsToDrain)
+// Inline, so that it adds no frame to the stack-depth-based collection windows. (see ThreadLocalCollectAndRetry)
+FORCEINLINE bool SatoriAllocator::GatedThreadLocalCollectAndRetry(SatoriRegion* region, size_t allocBytes, size_t size, ThreadLocalCollectionTrigger trigger)
+{
+    if (m_heap->Recycler()->NoGcBlocksCollections())
+    {
+        region->StopEscapeTracking();
+        // no evidence either way about whether tracking pays off, so no backoff
+        SatoriRegion::OnEscapeTrackingSuppressed();
+        return trigger == ThreadLocalCollectionTrigger::WindowLimit &&
+            region->StartAllocating(size, allocBytes) != 0;
+    }
+
+    return ThreadLocalCollectAndRetry(region, allocBytes, size, trigger);
+}
+
 SatoriObject* SatoriAllocator::AllocRegular(SatoriAllocationContext* context, size_t size, uint32_t flags)
 {
+    // before anything that may trigger a GC or poll, see CheckNoGcAllowance
+    m_heap->Recycler()->CheckNoGcAllowance(size, /* isLarge */ false);
+
     // when allocations cross certain thresholds, check if GC should start or help is needed.
     UpdateAllocStatsAndHelpIfNeeded(context);
 
@@ -1062,6 +1097,7 @@ tryAgain:
         {
             _ASSERTE((size_t)context->alloc_limit == region->GetAllocStart());
             size_t moreSpace = context->alloc_ptr + size - context->alloc_limit;
+            const size_t needed = moreSpace;
 
             // try allocate more to form a contiguous chunk to fit size
             size_t allocRemaining = region->GetTlgcAllocRemaining();
@@ -1114,10 +1150,18 @@ tryAgain:
                     }
                 }
 
+                // A no-GC region charges a refill in full, and a refill can take more than a small allowance has left.
+                SatoriRecycler* recycler = m_heap->Recycler();
+                if (recycler->IsNoGcRegionActive())
+                {
+                    moreSpace = recycler->NoGcSmallRefillLimit(moreSpace, needed);
+                }
+
                 if (region->Allocate(moreSpace, zeroInitialize))
                 {
                     context->alloc_limit += moreSpace;
                     context->alloc_bytes += moreSpace;
+                    recycler->ChargeNoGcAllowance(moreSpace, /* isLarge */ false);
 
                     SatoriObject* result = (SatoriObject*)(size_t)context->alloc_ptr;
                     if ((flags & GC_ALLOC_FINALIZE) &&
@@ -1161,7 +1205,7 @@ tryAgain:
             bool allocated;
             if (collectAtTlgcLimit)
             {
-                allocated = ThreadLocalCollectAndRetry(region, context->alloc_bytes, size, ThreadLocalCollectionTrigger::WindowLimit);
+                allocated = GatedThreadLocalCollectAndRetry(region, context->alloc_bytes, size, ThreadLocalCollectionTrigger::WindowLimit);
             }
             else
             {
@@ -1177,7 +1221,7 @@ tryAgain:
             if (region->IsEscapeTracking())
             {
                 // try performing thread local collection and see if we have enough space after that.
-                if (ThreadLocalCollectAndRetry(region, context->alloc_bytes, size, ThreadLocalCollectionTrigger::ExhaustedSpan))
+                if (GatedThreadLocalCollectAndRetry(region, context->alloc_bytes, size, ThreadLocalCollectionTrigger::ExhaustedSpan))
                 {
                     // we have enough free space in the region to continue
                     context->alloc_ptr = context->alloc_limit = (uint8_t*)region->GetAllocStart();
@@ -1240,10 +1284,13 @@ tryAgain:
         region->AttachToAllocatingOwner(&context->RegularRegion());
         if (SatoriUtil::IsGen0Enabled())
         {
+            // A no-GC region blocks thread-local collections, so tracking would not pay off. (see GatedThreadLocalCollectAndRetry)
+            // Checked first, so that the history of the thread is not touched.
+            bool track = !m_heap->Recycler()->NoGcBlocksCollections();
             switch (region->ReusableFor())
             {
             case SatoriRegion::ReuseLevel::Gen0:
-                if (!SatoriRegion::ShouldStartEscapeTracking())
+                if (!track || !SatoriRegion::ShouldStartEscapeTracking())
                 {
                     region->SetGenerationRelease(1);
                     break;
@@ -1252,7 +1299,7 @@ tryAgain:
                 region->EscapeAll();
                 goto fallthrough;
             case SatoriRegion::ReuseLevel::None:
-                if (!SatoriRegion::ShouldStartEscapeTracking())
+                if (!track || !SatoriRegion::ShouldStartEscapeTracking())
                 {
                     region->SetGenerationRelease(1);
                     break;
@@ -1352,6 +1399,8 @@ SatoriObject* SatoriAllocator::AllocRegularShared(SatoriAllocationContext* conte
 
                 context->alloc_ptr = (uint8_t*)result + size;
                 context->alloc_bytes += moreSpace;
+                // at most size + MIN_FREE_SIZE + INDEX_GRANULARITY, so there is nothing to limit
+                m_heap->Recycler()->ChargeNoGcAllowance(moreSpace, /* isLarge */ false);
                 // leave some space at the end for the free object
                 moreSpace -= Satori::MIN_FREE_SIZE;
                 context->alloc_limit = (uint8_t*)result + moreSpace;
@@ -1481,7 +1530,8 @@ void SatoriAllocator::TryGetRegularRegion(SatoriRegion*& region, size_t size)
     {
         // The granule right after the region, if it is free. That keeps the regions of a thread together.
         // Free memory has no header to read, so this takes a claim and nothing else.
-        if (page && nextStart < page->End())
+        // Not while a no-GC region is active: the regions that it parked in the cache are committed already. (see SatoriRecycler::StartNoGcRegion)
+        if (page && nextStart < page->End() && !m_heap->Recycler()->IsNoGcRegionActive())
         {
             size_t granule = (nextStart - page->Start()) >> Satori::REGION_BITS;
             if (page->TryClaimGranuleAt(granule))
@@ -1507,6 +1557,9 @@ SatoriObject* SatoriAllocator::AllocLarge(SatoriAllocationContext* context, size
     {
         return AllocHuge(context, size, flags);
     }
+
+    // before anything that may trigger a GC or poll, see CheckNoGcAllowance
+    m_heap->Recycler()->CheckNoGcAllowance(size, /* isLarge */ size >= m_lohThreshold);
 
     // when allocations cross certain thresholds, check if GC should start or help is needed.
     UpdateAllocStatsAndHelpIfNeeded(context);
@@ -1716,6 +1769,9 @@ SatoriObject* SatoriAllocator::AllocLargeShared(SatoriAllocationContext* context
 
 SatoriObject* SatoriAllocator::AllocHuge(SatoriAllocationContext* context, size_t size, uint32_t flags)
 {
+    // before anything that may trigger a GC or poll, see CheckNoGcAllowance
+    m_heap->Recycler()->CheckNoGcAllowance(size, /* isLarge */ size >= m_lohThreshold);
+
     // when allocations cross certain thresholds, check if GC should start or help is needed.
     UpdateAllocStatsAndHelpIfNeeded(context);
 
@@ -1779,6 +1835,9 @@ SatoriObject* SatoriAllocator::AllocPinned(SatoriAllocationContext* context, siz
     {
         return AllocHuge(context, size, flags);
     }
+
+    // before anything that may trigger a GC or poll, see CheckNoGcAllowance
+    m_heap->Recycler()->CheckNoGcAllowance(size, /* isLarge */ size >= m_lohThreshold);
 
     // when allocations cross certain thresholds, check if GC should start or help is needed.
     // NB: not while holding the lock. This may trigger a GC or do some GC work and, while the lock is held,

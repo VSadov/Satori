@@ -739,9 +739,15 @@ public:
     }
 
     // DOTNET_GCLatencyMode
-    static bool IsLowLatencyMode()
+    static int InitialLatencyMode()
     {
-        return (GCConfig::GetLatencyMode()) >= 2;
+        int64_t mode = GCConfig::GetLatencyMode();
+        if (mode < 0)
+        {
+            return 1; // pause_interactive
+        }
+
+        return (int)min(mode, (int64_t)3); // pause_sustained_low_latency
     }
 
     // DOTNET_gcIncrReloc

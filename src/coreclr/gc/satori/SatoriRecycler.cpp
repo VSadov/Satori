@@ -56,7 +56,7 @@ static const int MIN_GEN1_BUDGET = 2 * Satori::REGION_SIZE_GRANULARITY;
 
 // Publishes the barrier state to the barriers via the g_write_watch_table slot.
 // When EE is suspended, the EE may also switch to barrier code specialized for the state.
-void ToggleWriteBarrier(int barrierState, bool eeSuspended)
+void SatoriRecycler::ToggleWriteBarrier(int barrierState, bool eeSuspended)
 {
     // only the states that have a published counterpart could be set
     _ASSERTE(barrierState == SatoriRecycler::BARRIER_STATE_NOT_CONCURRENT ||
@@ -255,11 +255,14 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
         }
     }
 
+    m_latencyMode = SatoriUtil::InitialLatencyMode();
     InitializeIncrementalRelocation();
     if (!InitializeFullGCNotification())
     {
         return false;
     }
+
+    InitializeNoGc();
 
     m_gcState = GC_STATE_NONE;
     // The first GC is a full GC (see m_nextGcIsFullGc), thus cards are not needed until then.
@@ -326,8 +329,6 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
 #if _DEBUG
     m_conservativeScans = 0;
 #endif
-
-    m_isLowLatencyMode = SatoriUtil::IsLowLatencyMode();
 
     for (int i = 0; i < 3; i++)
     {
@@ -864,7 +865,12 @@ bool SatoriRecycler::ShouldDoConcurrent(int generation)
 
 void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
 {
-    if (m_gcState != GC_STATE_NONE)
+    // A no-GC region closes admission here, before the CAS below, so m_gcState stays GC_STATE_NONE while a region blocks collections.
+    // That holds because every GC starts on a thread in the cooperative mode, and nothing between this check and the CAS may poll
+    // for suspension or switch to the preemptive mode: the confirmation pause of StartNoGcRegion then sees every GC that passed
+    // the check before the region closed admission. (see WaitForCollectionsToDrain)
+    // An acquire: pairs with the final Exchange in TearDownNoGcRegion, so this GC sees the regions that the teardown freed.
+    if (m_gcState != GC_STATE_NONE || BlocksCollections(VolatileLoad(&m_noGcState)))
     {
         return;
     }
@@ -1860,7 +1866,7 @@ void SatoriRecycler::RequestCollection(CollectionRequest* request, size_t reques
     }
 }
 
-void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool compact, bool aggressive)
+void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool compact, bool aggressive, bool endsNoGcRegion)
 {
     _ASSERTE(generation == 1 || generation == 2);
 
@@ -1879,7 +1885,13 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
     if (!force)
     {
         // just check if it is time
+        // NB: a no-GC region stays, TryStartGC does not start a GC while a region blocks collections.
         MaybeTriggerGC(reason);
+        return;
+    }
+
+    if (!endsNoGcRegion && NoGcBlocksCollections())
+    {
         return;
     }
 
@@ -1907,6 +1919,18 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
         if (requestsCompleted())
         {
             break;
+        }
+
+        // Checked on every pass: a region that starts meanwhile makes TryStartGC refuse, and the next pass sees the region.
+        if (NoGcBlocksCollections())
+        {
+            if (!endsNoGcRegion)
+            {
+                return;
+            }
+
+            // Same as the stock GC: a forced collection ends a no-GC region.
+            EndNoGcRegionForForcedCollection();
         }
 
         TryStartGC(generation, reason);
@@ -2487,6 +2511,8 @@ void SatoriRecycler::BlockingCollectImpl()
     // The handshake with the trimmer relies on no GC starting between m_gcState = GC_STATE_NONE above and this call: a GC that started
     // before it would have its stop request undone here, and in the conservative mode it would mark while the trimmer frees regions.
     // That holds because the EE is still suspended here and every GC starts from a thread in the cooperative mode.
+    // For the same reason, a no-GC region stops the trimmer only after its confirmation pause, and lets it run again before it allows
+    // collections again. (see StartNoGcRegion and TearDownNoGcRegion)
     m_trimmer.SetOkToRun();
 
     m_gcNextTimeTarget = GetNowMillis() + SatoriUtil::GcRate();
@@ -7187,7 +7213,7 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
 
     // Sweeping and returning could be contentious.
     // If there are workers and we are in a low latency mode, do not participate.
-    if (isWorkerGCThread || ActiveWorkers() <= 0 || !m_isLowLatencyMode)
+    if (isWorkerGCThread || ActiveWorkers() <= 0 || !IsLowLatencyMode())
     {
         // ignore deadline on worker threads, we can't do anything else anyways.
         bool hasDeadline = !isWorkerGCThread && deadline;
@@ -7408,11 +7434,6 @@ size_t SatoriRecycler::GetGcDurationMillis(int generation)
 size_t SatoriRecycler::GetGcAccumulatingDurationMillis(int generation)
 {
     return m_gcAccmulatingDurationUsecs[generation];
-}
-
-bool& SatoriRecycler::IsLowLatencyMode()
-{
-    return m_isLowLatencyMode;
 }
 
 void SatoriRecycler::UpdateGcCounters(int64_t blockingStart)
