@@ -522,6 +522,7 @@ set(GC_SOURCES_WKS
     ../gc/satori/SatoriAllocator.cpp
     ../gc/satori/SatoriRecycler.cpp
     ../gc/satori/SatoriIncrementalRelocation.cpp
+    ../gc/satori/SatoriFullGCNotification.cpp
     ../gc/satori/SatoriTrimmer.cpp
     ../gc/satori/SatoriFinalizationQueue.cpp
     ../gc/satori/SatoriAllocationContext.cpp

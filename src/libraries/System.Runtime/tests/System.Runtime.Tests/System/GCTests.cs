@@ -548,7 +548,6 @@ namespace System.Tests
 
         }
 
-        [ActiveIssue("Satori NYI")]
         [Fact]
         public static void GCNotificationNegTests()
         {
@@ -566,7 +565,6 @@ namespace System.Tests
             Assert.Throws<ArgumentOutOfRangeException>(() => GC.WaitForFullGCComplete(-2));
         }
 
-        [ActiveIssue("Satori NYI")]
         [ConditionalTheory(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
         [ActiveIssue("https://github.com/dotnet/runtime/issues/73167", TestRuntimes.Mono)]
         [InlineData(true, -1)]
