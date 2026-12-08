@@ -36,6 +36,7 @@ public class NoGCRegionScenarios
             (nameof(LargeAllowanceExceeded), LargeAllowanceExceeded),
             (nameof(SmallContextRefillAndRetirementWithinAllowance), SmallContextRefillAndRetirementWithinAllowance),
             (nameof(ConcurrentOverrunDetectedOnEnd), ConcurrentOverrunDetectedOnEnd),
+            (nameof(UnusedRefillsOfOtherThreadsWithinAllowance), UnusedRefillsOfOtherThreadsWithinAllowance),
             (nameof(ReserveCoversOmittedLohSplitUnderConcurrentChurn), ReserveCoversOmittedLohSplitUnderConcurrentChurn),
             (nameof(LohEqualTotalSize), LohEqualTotalSize),
             (nameof(ForcedCollectEndsRegion), ForcedCollectEndsRegion),
@@ -225,12 +226,12 @@ public class NoGCRegionScenarios
         }
     }
 
-    // Extending or retiring an allocation context whose bytes were already charged to the region must not double-charge
-    // or check the full object size against what remains after the initial 64 KB refill, and shared refills must clamp/refund too.
+    // Extending or retiring an allocation context whose bytes were already charged to the region must not charge them twice,
+    // or check the whole object against what is left, and shared refills must be bounded and refunded too.
     private static void SmallContextRefillAndRetirementWithinAllowance()
     {
-        // Shared-region allocations: 200 * 1 KB = 200 KB within a 256 KB budget (~68.8 KB headroom > 64 KB refill quantum,
-        // while 200 unrefunded 512-byte index-aligned shared refills would charge ~300 KB and exceed the allowance).
+        // Shared-region allocations: 200 * 1 KB = 200 KB within a 256 KB request, while 200 index-aligned shared refills
+        // that were not refunded would charge ~300 KB.
         RunOnThread(() =>
         {
             t_sink = Array.Empty<byte>();
@@ -244,11 +245,10 @@ public class NoGCRegionScenarios
             t_sink = null;
         });
 
-        // Fast-allocating thread (private 2 MB region):
-        //  1. < 32 KB objects (5 * 28 KB = 140 KB within 148 KB): two 64 KB refills leave ~24 KB in m_noGcSmallRemaining (< 28 KB)
-        //     and ~21 KB unused in context, so the 5th 28 KB allocation needs only ~7 KB more;
-        //  2. [32 KB, 85 KB) medium/pinned objects after a 64 KB small refill within 96 KB (~36.8 KB left < 60 KB before refund);
-        //  3. Advancing across a 2 MB region tail so retiring the span refunds unused context bytes.
+        // A fast-allocating thread, with a region of its own:
+        //  1. objects below 32 KB (5 * 28 KB = 140 KB within 148 KB), each of which extends a context that holds part of it already;
+        //  2. medium and pinned objects in [32 KB, 85 KB), charged by their size, after a small refill within 96 KB;
+        //  3. advancing across the tails of 2 MB regions, so that retiring a span refunds its unused bytes.
         RunOnThread(() =>
         {
             for (int i = 0; i < 256; i++)
@@ -303,10 +303,16 @@ public class NoGCRegionScenarios
         Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
         GC.KeepAlive(keep);
 
-        // Exceeding only the callback threshold concurrently (6 MB > 4 MB threshold, <= 8.4 MB LOH allowance) still succeeds on End.
+        // Crossing only the callback threshold concurrently (6 MB > 4 MB threshold, <= 8.4 MB LOH allowance) still succeeds on End,
+        // and the callback runs once.
         StartRegion(10L * MB, 8L * MB);
         int callbackCount = 0;
-        GC.RegisterNoGCRegionCallback(4L * MB, () => Interlocked.Increment(ref callbackCount));
+        var callbackRan = new ManualResetEventSlim();
+        GC.RegisterNoGCRegionCallback(4L * MB, () =>
+        {
+            Interlocked.Increment(ref callbackCount);
+            callbackRan.Set();
+        });
         using (var barrier = new Barrier(2))
         {
             RunOnThreads(2, t =>
@@ -317,8 +323,90 @@ public class NoGCRegionScenarios
         }
 
         GC.EndNoGCRegion();
+        // Due whether an allocation found the threshold crossed or the end of the region did. The finalizer thread runs it.
+        Assert.True(callbackRan.Wait(TimeSpan.FromSeconds(60)), "The callback did not run");
+        Assert.Equal(1, Volatile.Read(ref callbackCount));
         GC.KeepAlive(keep);
-        GC.KeepAlive(callbackCount);
+    }
+
+    // Refills that other threads hold unused are charged, but must neither end the region nor fail EndNoGCRegion while what is allocated
+    // stays within the request. Each of these threads allocates one small object in the region, from an emptied allocation context, so
+    // a refill of its own could take up to 64 KB: in all much more than the 5% slack of the request.
+    private static void UnusedRefillsOfOtherThreadsWithinAllowance()
+    {
+        const int Threads = 32;
+        const int Total = 2 * MB;
+        const int Chunk = 8 * 1024;
+        var held = new object[Threads];
+        var keep = new byte[(Total - 256 * 1024) / Chunk][];
+        int ready = 0, go = 0, done = 0, release = 0;
+        var threads = new Thread[Threads];
+        for (int i = 0; i < Threads; i++)
+        {
+            int t = i;
+            threads[i] = new Thread(() =>
+            {
+                // fast enough to allocate from a region of its own, where a refill takes the most
+                for (int j = 0; j < 4096; j++)
+                {
+                    t_sink = new byte[1000];
+                }
+
+                t_sink = null;
+                Interlocked.Increment(ref ready);
+                while (Volatile.Read(ref go) == 0)
+                {
+                    Thread.Sleep(1);
+                }
+
+                held[t] = new byte[100];
+                Interlocked.Increment(ref done);
+                while (Volatile.Read(ref release) == 0)
+                {
+                    Thread.Sleep(1);
+                }
+            });
+            threads[i].Start();
+        }
+
+        try
+        {
+            while (Volatile.Read(ref ready) < Threads)
+            {
+                Thread.Sleep(1);
+            }
+
+            // empties the allocation contexts
+            GC.Collect();
+            StartRegion(Total);
+            Volatile.Write(ref go, 1);
+            while (Volatile.Read(ref done) < Threads)
+            {
+                Thread.Sleep(1);
+            }
+
+            for (int i = 0; i < keep.Length; i++)
+            {
+                keep[i] = new byte[Chunk - 24];
+            }
+
+            bool active = GCSettings.LatencyMode == GCLatencyMode.NoGCRegion;
+            GC.EndNoGCRegion();
+            Assert.True(active, "The region ended early");
+        }
+        finally
+        {
+            // also lets the threads finish if the region did not start
+            Volatile.Write(ref go, 1);
+            Volatile.Write(ref release, 1);
+            foreach (Thread thread in threads)
+            {
+                thread.Join();
+            }
+        }
+
+        GC.KeepAlive(held);
+        GC.KeepAlive(keep);
     }
 
     // With lohSize omitted, the staged reserve covers both small and large allowances and cannot be drained by concurrent

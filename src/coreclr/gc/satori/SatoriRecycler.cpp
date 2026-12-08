@@ -1870,8 +1870,6 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
 {
     _ASSERTE(generation == 1 || generation == 2);
 
-    size_t requestNumber = VolatileLoad(&m_gcStartSequence) + 1;
-
     // only blocked & forced GC is strictly observable - via finalization.
     // otherwise it is kind of a suggestion to maybe start collecting
 
@@ -1890,10 +1888,32 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
         return;
     }
 
-    if (!endsNoGcRegion && NoGcBlocksCollections())
+    if (!endsNoGcRegion)
     {
+        // An OS low-memory notification does not end a no-GC region. It is only a hint, which the OS repeats while memory stays low,
+        // so it is dropped while a region blocks collections, or while a region starts or ends. (m_noGcLock is held then)
+        // Otherwise it holds m_noGcLock until it has collected, so no region starts meanwhile: its requests never outlive it into
+        // the first GC after a region.
+        if (m_noGcLock.TryEnter())
+        {
+            // With the lock, a region that blocks collections is active.
+            if (!NoGcBlocksCollections())
+            {
+                CollectForced(generation, blocking, compact, aggressive, reason);
+            }
+
+            m_noGcLock.Leave();
+        }
+
         return;
     }
+
+    CollectForced(generation, blocking, compact, aggressive, reason);
+}
+
+void SatoriRecycler::CollectForced(int generation, bool blocking, bool compact, bool aggressive, gc_reason reason)
+{
+    size_t requestNumber = VolatileLoad(&m_gcStartSequence) + 1;
 
     CollectionRequest* blockingRequest = blocking ? &m_blockingRequests[generation - 1] : nullptr;
     CollectionRequest* request = aggressive ? &m_trimRequest :
@@ -1922,13 +1942,9 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
         }
 
         // Checked on every pass: a region that starts meanwhile makes TryStartGC refuse, and the next pass sees the region.
+        // A low-memory request holds m_noGcLock, so no region starts meanwhile. (see Collect)
         if (NoGcBlocksCollections())
         {
-            if (!endsNoGcRegion)
-            {
-                return;
-            }
-
             // Same as the stock GC: a forced collection ends a no-GC region.
             EndNoGcRegionForForcedCollection();
         }

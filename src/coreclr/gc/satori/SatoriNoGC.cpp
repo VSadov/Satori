@@ -51,6 +51,9 @@
 //  - Allocations are charged to the allowances of small and large objects at the entries of the allocation slow paths.
 //    (see CheckNoGcAllowance, ChargeNoGcAllowance) The region ends early when an allowance runs out, or when a collection is forced;
 //    EndNoGcRegion also reconciles any concurrent overrun. Ending early only reopens admission. The usual triggers decide whether a GC follows.
+//  - A refill of a small allocation context is charged in full, before its bytes are allocated. What refills may hold beyond the objects
+//    that asked for them comes from the slack of the small allowance (x 1.05), so a small balance goes negative only when more was
+//    allocated than requested, however many threads hold unused refills. (see TakeNoGcSmallSlack)
 //
 // Deliberate differences from the stock GC:
 //  - The start suspends the runtime only to confirm that no collection runs and to switch the barrier. It collects nothing, and the collection
@@ -60,13 +63,15 @@
 //    The stock GC instead treats the start as a full blocking GC. Satori defers the full GC until after the region, and runs it
 //    concurrently whenever it would run any other full GC concurrently.
 //  - After an early end, EndNoGcRegion reports induced or allocation exceeded. The stock GC reports not in progress then. All three throw.
-//  - Pinned objects are charged by their size, as all others. The bytes that are already in the allocation context of a thread at the start
-//    are not charged.
+//  - Large and pinned objects, and small ones that the large allocator serves, are charged by their size. The bytes that are already
+//    in the allocation context of a thread at the start are not charged.
 //  - Huge objects commit their memory when they are allocated; the reserve covers only the objects that fit in a region.
 //  - With lohSize == totalSize small objects still get one pacing quantum (PACE_BUDGET); the stock GC uses its gen0 budget then.
+//  - A callback is due when an allocation would cross its threshold, or when the region ends after allocations that crossed it
+//    concurrently. The stock GC runs a callback only when an allocation finds the threshold crossed already, and abandons it otherwise.
 //  - A nested start ends the region in progress, same as in the stock GC, and schedules its callback as abandoned, so that the finalizer
 //    frees it. The stock GC drops the callback.
-//  - An OS low-memory notification does not end a region: its reserve is committed already.
+//  - An OS low-memory notification does not end a region: its reserve is committed already. The collection that it requests is dropped.
 //  - If an earlier full GC overflowed the finalization queue, draining it forces a full GC to enqueue the rest and ends the region.
 //    (see SatoriGC::GetNextFinalizable)
 
@@ -79,6 +84,7 @@ void SatoriRecycler::InitializeNoGc()
     m_noGcSmallAllowance = m_noGcLargeAllowance = 0;
     m_noGcSmallWithheld = m_noGcLargeWithheld = 0;
     m_noGcSmallRemaining = m_noGcLargeRemaining = 0;
+    m_noGcSmallSlack = 0;
     m_noGcCallback = nullptr;
     m_finalizerWork = nullptr;
 }
@@ -194,7 +200,7 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     if (m_noGcState == NOGC_ACTIVE)
     {
         // Same as the stock GC: a nested start fails and ends the region in progress.
-        TearDownNoGcRegion(NOGC_NONE, end_no_gc_success);
+        TearDownNoGcRegion(NOGC_NONE, end_no_gc_success, /* callbackDue */ false);
         m_noGcLock.Leave();
         return start_no_gc_in_progress;
     }
@@ -203,8 +209,9 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     _ASSERTE(m_noGcState == NOGC_NONE || m_noGcState == NOGC_ENDED_EARLY);
 
     // The allowances are independent. Omitting lohSize prepares both kinds for the total, same as in the stock GC.
+    size_t requestedSmall = (size_t)(lohSizeKnown ? totalSize - lohSize : totalSize);
     size_t smallAllowance, largeAllowance;
-    if (!TryScaleNoGcAllowance((size_t)(lohSizeKnown ? totalSize - lohSize : totalSize), &smallAllowance) ||
+    if (!TryScaleNoGcAllowance(requestedSmall, &smallAllowance) ||
         !TryScaleNoGcAllowance((size_t)(lohSizeKnown ? lohSize : totalSize), &largeAllowance))
     {
         m_noGcLock.Leave();
@@ -266,11 +273,15 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     // A charge of a previous region is done before the confirmation pause ends: nothing between the check of the state and the charge polls.
     m_noGcSmallRemaining = (int64_t)smallInitial;
     m_noGcLargeRemaining = (int64_t)largeAllowance;
+    // What the small allowance has beyond the request: what refills may hold unused. (see TakeNoGcSmallSlack)
+    // With lohSize == totalSize, half of the pacing quantum, so that incidental allocations of up to the other half never end the region.
+    size_t smallSlack = smallAllowance != 0 ? smallInitial - requestedSmall : Satori::PACE_BUDGET / 2;
+    m_noGcSmallSlack = (int64_t)ALIGN_DOWN(smallSlack, Satori::OBJECT_ALIGNMENT);
     m_noGcCallback = nullptr;
     m_noGcEndStatus = end_no_gc_success;
 
     // Publishes the above to the threads that charge before any staged region enters the cache, while m_noGcLock keeps
-    // TearDownNoGcRegion out until PublishStagedRegions has spliced all of them in. (see ChargeNoGcAllowance)
+    // TearDownNoGcRegion out until PublishStagedRegions has spliced all of them in. (see ActiveNoGcSequence)
     Interlocked::Exchange(&m_noGcState, NOGC_ACTIVE);
     m_heap->Allocator()->PublishStagedRegions(&stagedReserve);
 
@@ -366,8 +377,8 @@ void SatoriRecycler::SkipCardsUntilFullGc()
 }
 
 // Ends the active region. m_noGcLock is held and the state is ACTIVE. No collection runs, and none can start until the last step.
-// The order of the steps matters.
-void SatoriRecycler::TearDownNoGcRegion(int finalState, int status)
+// A registered callback runs if it is due, else it is abandoned. The order of the steps matters.
+void SatoriRecycler::TearDownNoGcRegion(int finalState, int status, bool callbackDue)
 {
     _ASSERTE(m_noGcLock.IsLocked());
     _ASSERTE(m_noGcState == NOGC_ACTIVE);
@@ -381,7 +392,7 @@ void SatoriRecycler::TearDownNoGcRegion(int finalState, int status)
 
     if (m_noGcCallback != nullptr)
     {
-        ScheduleNoGcCallback(/* abandoned */ status != end_no_gc_alloc_exceeded);
+        ScheduleNoGcCallback(/* abandoned */ !callbackDue);
     }
 
     // What is left of the reserve. No collection runs, so no thread scans a stack. (see SatoriAllocator::FreeToBitmap)
@@ -407,11 +418,16 @@ int SatoriRecycler::EndNoGcRegion()
     case NOGC_ACTIVE:
     {
         // Concurrent threads can each pass CheckNoGcAllowance and overshoot before EndNoGcRegion is called.
-        bool exceeded =
-            VolatileLoad(&m_noGcSmallRemaining) + m_noGcSmallWithheld < 0 ||
-            VolatileLoad(&m_noGcLargeRemaining) + m_noGcLargeWithheld < 0;
+        // A large object is charged by its size. A small balance includes refills that are not allocated yet, but those are
+        // bounded by the slack of the allowance, so it goes negative only when more was allocated than requested. (see TakeNoGcSmallSlack)
+        int64_t smallLeft = VolatileLoad(&m_noGcSmallRemaining);
+        int64_t largeLeft = VolatileLoad(&m_noGcLargeRemaining);
+        bool exceeded = smallLeft + m_noGcSmallWithheld < 0 || largeLeft + m_noGcLargeWithheld < 0;
+        // An allocation that crossed the callback threshold concurrently with another one may have passed its check without
+        // making the callback due. The threshold was crossed all the same. (see OnNoGcAllowanceExhausted)
+        bool callbackDue = smallLeft < 0 || largeLeft < 0;
         int status = exceeded ? end_no_gc_alloc_exceeded : end_no_gc_success;
-        TearDownNoGcRegion(NOGC_NONE, status);
+        TearDownNoGcRegion(NOGC_NONE, status, callbackDue);
         return status;
     }
     case NOGC_ENDED_EARLY:
@@ -435,7 +451,7 @@ void SatoriRecycler::EndNoGcRegionForForcedCollection()
     // With the lock, ENTERING and ENDING have resolved, and there may be no region any more.
     if (m_noGcState == NOGC_ACTIVE)
     {
-        TearDownNoGcRegion(NOGC_ENDED_EARLY, end_no_gc_induced);
+        TearDownNoGcRegion(NOGC_ENDED_EARLY, end_no_gc_induced, /* callbackDue */ false);
     }
 
     m_noGcLock.Leave();
@@ -462,7 +478,9 @@ void SatoriRecycler::OnNoGcAllowanceExhausted(size_t size, bool isLarge)
 
         if (VolatileLoad(remaining) < (int64_t)size)
         {
-            TearDownNoGcRegion(NOGC_ENDED_EARLY, end_no_gc_alloc_exceeded);
+            // a callback ran above
+            _ASSERTE(m_noGcCallback == nullptr);
+            TearDownNoGcRegion(NOGC_ENDED_EARLY, end_no_gc_alloc_exceeded, /* callbackDue */ true);
         }
     }
 

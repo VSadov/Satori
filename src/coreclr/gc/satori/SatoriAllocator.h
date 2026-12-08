@@ -81,6 +81,7 @@ public:
     size_t GetTotalAllocatedBytes();
     size_t GetTotalAllocatedBytesPrecise();
     void PublishAllocatedBytesOnThreadExit(SatoriAllocationContext* context);
+    void CloseNoGcSmallContextOnThreadExit(SatoriAllocationContext* context);
 
     SatoriWorkChunk* TryGetWorkChunk();
     SatoriWorkChunk* GetWorkChunk();
@@ -207,6 +208,7 @@ private:
     void UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext * context);
     bool GatedThreadLocalCollectAndRetry(SatoriRegion* region, size_t allocBytes, size_t size, ThreadLocalCollectionTrigger trigger);
     NOINLINE void RefundUnusedSmallContextForNoGc(SatoriAllocationContext* context);
+    void CheckNoGcAllowanceBySize(SatoriAllocationContext* context, size_t size);
     SatoriObject* AllocRegular(SatoriAllocationContext* context, size_t size, uint32_t flags);
     SatoriObject* AllocRegularShared(SatoriAllocationContext* context, size_t size, uint32_t flags);
     SatoriObject* AllocLarge(SatoriAllocationContext* context, size_t size, uint32_t flags);

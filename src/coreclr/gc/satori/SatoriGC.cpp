@@ -437,6 +437,7 @@ void SatoriGC::FixAllocContext(gc_alloc_context* acontext, void* arg, void* heap
     // this is only called when thread is terminating and about to clear its context.
     // NB: it is called on the terminating thread itself.
     SatoriAllocationContext* context = (SatoriAllocationContext*)acontext;
+    m_heap->Allocator()->CloseNoGcSmallContextOnThreadExit(context);
     context->Deactivate(m_heap->Recycler(), /*detach*/ true);
     m_heap->Allocator()->PublishAllocatedBytesOnThreadExit(context);
 }
