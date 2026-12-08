@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TestLibrary;
@@ -28,6 +29,12 @@ public class NoGCRegionScenarios
     [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
     public static int TestEntryPoint()
     {
+        if (Environment.GetEnvironmentVariable("NoGCRegionScenarios_OomChild") == "1")
+        {
+            RunOomAfterClearingSmallContextChild();
+            return 100;
+        }
+
         var scenarios = new List<(string Name, Action Run)>
         {
             (nameof(NoCollectionsWithinAllowance), NoCollectionsWithinAllowance),
@@ -47,6 +54,7 @@ public class NoGCRegionScenarios
             (nameof(FullCollectionAfterRegion), FullCollectionAfterRegion),
             (nameof(YoungRefsIntoOldSurvive), YoungRefsIntoOldSurvive),
             (nameof(FinalizerOverflowEndsRegion), FinalizerOverflowEndsRegion),
+            (nameof(OomAfterClearingSmallContextKeepsAllocatorConsistent), OomAfterClearingSmallContextKeepsAllocatorConsistent),
             (nameof(StartRacesCollections), StartRacesCollections),
             (nameof(ConcurrentStress), ConcurrentStress),
         };
@@ -1030,5 +1038,66 @@ public class NoGCRegionScenarios
         GC.EndNoGCRegion();
         AssertSameCounts(before, after, nameof(RegionSurvivesIdleTrimmer));
         Assert.True(committedAfter >= committedBefore, $"the reserve was decommitted: {committedBefore} -> {committedAfter}");
+    }
+
+    [StructLayout(LayoutKind.Sequential, Size = 65528)]
+    private struct HugeArrayElement
+    {
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static object AllocateHugeElementArray(int length) => new HugeArrayElement[length];
+
+    private static void RunOomAfterClearingSmallContextChild()
+    {
+        StartRegion(4L * MB);
+        t_sink = new byte[4096];
+        t_sink = new object();
+        Assert.Throws<OutOfMemoryException>(static () => t_sink = AllocateHugeElementArray(Array.MaxLength));
+        t_sink = new object();
+        t_sink = null;
+        Assert.Throws<InvalidOperationException>(GC.EndNoGCRegion);
+    }
+
+    // When an allocation clears the thread's small allocation context (for example, to refund unused NoGC bytes)
+    // and then fails with OOM without running a GC, the fast allocator's cached limit must also be cleared.
+    private static void OomAfterClearingSmallContextKeepsAllocatorConsistent()
+    {
+        if (IntPtr.Size < 8 ||
+            !OutOfProcessTest.OutOfProcessTestsSupported ||
+            OperatingSystem.IsIOS() ||
+            OperatingSystem.IsTvOS() ||
+            OperatingSystem.IsBrowser() ||
+            OperatingSystem.IsWasi())
+        {
+            return;
+        }
+
+        string processPath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(processPath))
+        {
+            return;
+        }
+
+        var psi = new ProcessStartInfo(processPath)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+
+        string entryArg = Environment.GetCommandLineArgs()[0];
+        if (!Utilities.IsNativeAot && entryArg.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.ArgumentList.Add(entryArg);
+        }
+
+        psi.Environment["NoGCRegionScenarios_OomChild"] = "1";
+        psi.Environment["DOTNET_gcAllowVeryLargeObjects"] = "1";
+        psi.Environment["DOTNET_GCLOHThreshold"] = "900000000000";
+
+        ProcessTextOutput output = Process.RunAndCaptureText(psi, TimeSpan.FromMinutes(2));
+        Assert.True(output.ExitStatus.ExitCode == 100,
+            $"OOM child exited with {output.ExitStatus.ExitCode}.\nstdout:\n{output.StandardOutput}\nstderr:\n{output.StandardError}");
     }
 }
