@@ -36,7 +36,132 @@ class BasicThreading
         if (FinalizeTest.Run() != Pass)
             return Fail;
 
+        if (!OperatingSystem.IsWasi() && !OperatingSystem.IsBrowser())
+        {
+            if (FullGCNotificationWaitTest.Run() != Pass)
+                return Fail;
+        }
+
         return Pass;
+    }
+}
+
+class FullGCNotificationWaitTest
+{
+    public static int Run()
+    {
+        if (GC.WaitForFullGCApproach(0) != GCNotificationStatus.NotApplicable ||
+            GC.WaitForFullGCComplete(0) != GCNotificationStatus.NotApplicable)
+        {
+            Console.WriteLine("FullGCNotificationWaitTest failed: expected NotApplicable before registration");
+            return BasicThreading.Fail;
+        }
+
+        using ManualResetEvent approachReady = new ManualResetEvent(false);
+        using ManualResetEvent completeReady = new ManualResetEvent(false);
+        using ManualResetEvent registered = new ManualResetEvent(false);
+        WeakReference approachRoot = new WeakReference(null);
+        WeakReference completeRoot = new WeakReference(null);
+        GCNotificationStatus approachStatus = GCNotificationStatus.Failed;
+        GCNotificationStatus completeStatus = GCNotificationStatus.Failed;
+
+        Thread approachWaiter = new Thread(() =>
+        {
+            DirtyDeferredTransitionFrame();
+            OverwriteStack();
+            object liveOnStack = CreateTrackedRoot(approachRoot);
+            approachReady.Set();
+            registered.WaitOne();
+            approachStatus = GC.WaitForFullGCApproach(-1);
+            GC.KeepAlive(liveOnStack);
+        })
+        {
+            IsBackground = true
+        };
+
+        Thread completeWaiter = new Thread(() =>
+        {
+            DirtyDeferredTransitionFrame();
+            OverwriteStack();
+            object liveOnStack = CreateTrackedRoot(completeRoot);
+            completeReady.Set();
+            registered.WaitOne();
+            completeStatus = GC.WaitForFullGCComplete(-1);
+            GC.KeepAlive(liveOnStack);
+        })
+        {
+            IsBackground = true
+        };
+
+        approachWaiter.Start();
+        completeWaiter.Start();
+        approachReady.WaitOne();
+        completeReady.WaitOne();
+
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.RegisterForFullGCNotification(1, 1);
+        bool rootsAlive;
+        try
+        {
+            registered.Set();
+            Thread.Sleep(100);
+
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            }
+
+            rootsAlive = approachRoot.IsAlive && completeRoot.IsAlive;
+        }
+        finally
+        {
+            GC.CancelFullGCNotification();
+        }
+
+        if (!approachWaiter.Join(30_000) || !completeWaiter.Join(30_000))
+        {
+            Console.WriteLine("FullGCNotificationWaitTest failed: waiters did not exit after cancellation");
+            return BasicThreading.Fail;
+        }
+
+        if (!rootsAlive ||
+            approachStatus != GCNotificationStatus.Canceled ||
+            completeStatus != GCNotificationStatus.Canceled ||
+            GC.WaitForFullGCApproach(0) != GCNotificationStatus.NotApplicable ||
+            GC.WaitForFullGCComplete(0) != GCNotificationStatus.NotApplicable)
+        {
+            Console.WriteLine($"FullGCNotificationWaitTest failed: rootsAlive={rootsAlive}, approach={approachStatus}, complete={completeStatus}");
+            return BasicThreading.Fail;
+        }
+
+        Console.WriteLine("FullGCNotificationWaitTest passed");
+        return BasicThreading.Pass;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void DirtyDeferredTransitionFrame()
+    {
+        // Large allocation enters RhpGcAlloc and sets m_pDeferredTransitionFrame on a frame that pops on return.
+        GC.KeepAlive(new byte[100_000]);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void OverwriteStack()
+    {
+        Span<ulong> scratch = stackalloc ulong[64];
+        scratch.Fill(0xDEAD_BEEF_CAFE_BABEUL);
+        if (scratch[0] == 0)
+        {
+            Console.WriteLine();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static object CreateTrackedRoot(WeakReference tracker)
+    {
+        object root = new byte[100];
+        tracker.Target = root;
+        return root;
     }
 }
 

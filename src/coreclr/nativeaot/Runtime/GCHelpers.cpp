@@ -311,25 +311,23 @@ FCIMPL0(FC_BOOL_RET, RhCancelFullGCNotification)
 }
 FCIMPLEND
 
-FCIMPL1(int32_t, RhWaitForFullGCApproach, int32_t millisecondsTimeout)
+// This must be called via p/invoke rather than RuntimeImport since it blocks in preemptive mode
+// and needs a transition frame so the GC can walk the waiting thread's stack.
+EXTERN_C int32_t QCALLTYPE RhWaitForFullGCApproach(int32_t millisecondsTimeout)
 {
     ASSERT(millisecondsTimeout >= -1);
-    ASSERT(ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode());
+    ASSERT(!ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode());
 
-    int timeout = millisecondsTimeout == -1 ? INFINITE : millisecondsTimeout;
     return GCHeapUtilities::GetGCHeap()->WaitForFullGCApproach(millisecondsTimeout);
 }
-FCIMPLEND
 
-FCIMPL1(int32_t, RhWaitForFullGCComplete, int32_t millisecondsTimeout)
+EXTERN_C int32_t QCALLTYPE RhWaitForFullGCComplete(int32_t millisecondsTimeout)
 {
     ASSERT(millisecondsTimeout >= -1);
-    ASSERT(ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode());
+    ASSERT(!ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode());
 
-    int timeout = millisecondsTimeout == -1 ? INFINITE : millisecondsTimeout;
     return GCHeapUtilities::GetGCHeap()->WaitForFullGCComplete(millisecondsTimeout);
 }
-FCIMPLEND
 
 FCIMPL0(int64_t, RhGetGCSegmentSize)
 {
