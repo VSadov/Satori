@@ -199,12 +199,7 @@ private:
 bool SatoriRecycler::Initialize(SatoriHeap* heap)
 {
     new (&m_workerGate) SatoriGate();
-    m_gateSignaled = 0;
-    m_workerWoken = 0;
-    m_activeWorkers= 0;
-    m_totalWorkers = 0;
-    m_spinningWorkers = 0;
-    m_busyInactiveWorkers = 0;
+    m_workerState = 0;
 
     m_noWorkSince = 0;
 
@@ -367,8 +362,11 @@ void SatoriRecycler::ShutDown()
 /* static */
 void SatoriRecycler::WorkerThreadMainLoop(void* param)
 {
-    SatoriRecycler* recycler = (SatoriRecycler*)param;
-    Interlocked::Increment(&recycler->m_activeWorkers);
+    SatoriRecycler* recycler = static_cast<SatoriRecycler*>(param);
+
+    // AskForHelpCore counted this thread in total and busyInactive while spawning it.
+    // Move into active so initial entry and turnaround after work share the same path.
+    recycler->AdjustWorkerState(WORKER_ONE_ACTIVE - WORKER_ONE_BUSY_INACTIVE);
 
     // workers run at a higher priority in blocking phases. The priority is switched lazily, when released into a different phase.
     bool boosted = false;
@@ -376,14 +374,28 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
     for (;;)
     {
-        Interlocked::Decrement(&recycler->m_activeWorkers);
+        size_t state = VolatileLoad(&recycler->m_workerState);
+        while (state & WORKER_STATE_SIGNALED)
+        {
+            if (recycler->TryUpdateWorkerState(state & ~WORKER_STATE_SIGNALED, state))
+            {
+                goto released;
+            }
+        }
+
+        // Transition directly from active to spinning. While spinning > 0, invites do not wake sleeping workers.
+        recycler->AdjustWorkerState(WORKER_ONE_SPINNER - WORKER_ONE_ACTIVE);
 
         for (;;)
         {
-            if (recycler->m_gateSignaled &&
-               Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
+            state = VolatileLoad(&recycler->m_workerState);
+            while (state & WORKER_STATE_SIGNALED)
             {
-                goto released;
+                size_t next = (state - WORKER_ONE_SPINNER + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
+                if (recycler->TryUpdateWorkerState(next, state))
+                {
+                    goto released;
+                }
             }
 
             // spin for ~10 microseconds (GcSpin)
@@ -401,12 +413,9 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
             int64_t limit = lastTick + ticksPerMicro * spinUs;
 
-            // While we count as spinning, invites do not wake sleeping workers. We will take the gate.
-            Interlocked::Increment(&recycler->m_spinningWorkers);
-
             // We do not know how long YieldProcessor takes, it varies a lot between hardware.
             // Start with a short batch and keep doubling it, but only while batches take less than a microsecond.
-            // After that the batch stays the same, so the clock is read about once per microsecond
+            // After that the batch stays the same, so the worker state and clock are read about once per microsecond
             // and we overshoot the limit by no more than one batch.
             int i = 1;
             int64_t now;
@@ -416,18 +425,16 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                 while (--j > 0)
                 {
                     YieldProcessor();
+                }
 
-                    if (recycler->m_gateSignaled)
+                state = VolatileLoad(&recycler->m_workerState);
+                while (state & WORKER_STATE_SIGNALED)
+                {
+                    // Atomically stop counting as spinning, count as active, and claim the gate.
+                    size_t next = (state - WORKER_ONE_SPINNER + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
+                    if (recycler->TryUpdateWorkerState(next, state))
                     {
-                        // Stop counting as spinning before taking the gate. An invite that comes right after we take it
-                        // must not count on us to take it as well. (see AskForHelp)
-                        Interlocked::Decrement(&recycler->m_spinningWorkers);
-                        if (Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
-                        {
-                            goto released;
-                        }
-
-                        Interlocked::Increment(&recycler->m_spinningWorkers);
+                        goto released;
                     }
                 }
 
@@ -447,41 +454,92 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             }
             while (now < limit);
 
-            // An invite that saw us spinning did not wake anybody, so look at the gate once more after we stop counting.
-            // Both the decrement and signaling the gate are full fences, thus either we see the gate signaled here,
-            // or the inviter sees that we no longer spin and wakes a sleeping worker. (see AskForHelp)
-            Interlocked::Decrement(&recycler->m_spinningWorkers);
-            if (recycler->m_gateSignaled &&
-                Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
+            // Stop counting as spinning only if the gate is still not signaled; otherwise claim the invite.
+            state = VolatileLoad(&recycler->m_workerState);
+            for (;;)
             {
-                goto released;
+                if (state & WORKER_STATE_SIGNALED)
+                {
+                    size_t next = (state - WORKER_ONE_SPINNER + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
+                    if (recycler->TryUpdateWorkerState(next, state))
+                    {
+                        goto released;
+                    }
+                }
+                else
+                {
+                    if (recycler->TryUpdateWorkerState(state - WORKER_ONE_SPINNER, state))
+                    {
+                        break;
+                    }
+                }
             }
 
             // Wait returns true if was woken up.
             if (!recycler->m_workerGate.TimedWait(10000))
             {
-                // We timed out without consuming a wake. Unregister first, then recheck the gate:
-                // an inviter that counted us as idle before the decrement did not create a worker.
-                // If no other worker could take the invite, stay for it, unless an inviter has already replaced us. (see BusyWorkers)
-                int remaining = Interlocked::Decrement(&recycler->m_totalWorkers);
-                if (VolatileLoad(&recycler->m_gateSignaled) &&
-                    remaining <= recycler->BusyWorkers() &&
-                    remaining < recycler->MaxWorkers() &&
-                    Interlocked::CompareExchange(&recycler->m_totalWorkers, remaining + 1, remaining) == remaining)
+                // We timed out without consuming a wake. If an invite is pending and no other worker can take it
+                // (within MaxWorkers), claim it instead of retiring; otherwise atomically unregister and exit.
+                int maxWorkers = -1;
+                state = VolatileLoad(&recycler->m_workerState);
+                for (;;)
                 {
-                    continue;
-                }
+                    int remaining = WorkerTotal(state) - 1;
+                    if ((state & WORKER_STATE_SIGNALED) && remaining <= WorkerBusy(state))
+                    {
+                        if (maxWorkers < 0)
+                        {
+                            maxWorkers = recycler->MaxWorkers();
+                        }
 
-                return;
+                        if (remaining < maxWorkers)
+                        {
+                            size_t next = (state + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
+                            if (recycler->TryUpdateWorkerState(next, state))
+                            {
+                                goto released;
+                            }
+
+                            continue;
+                        }
+                    }
+
+                    if (recycler->TryUpdateWorkerState(state - WORKER_ONE_TOTAL, state))
+                    {
+                        return;
+                    }
+                }
             }
 
-            // if there is a wake, clear it as it may no longer wake anything
-            Interlocked::And(&recycler->m_workerWoken, 0);
+            // Clear the pending-wake flag; claim the gate immediately if signaled, or re-enter spinning.
+            state = VolatileLoad(&recycler->m_workerState);
+            for (;;)
+            {
+                if (state & WORKER_STATE_SIGNALED)
+                {
+                    size_t next = (state & ~(WORKER_STATE_WOKEN | WORKER_STATE_SIGNALED)) + WORKER_ONE_ACTIVE;
+                    if (recycler->TryUpdateWorkerState(next, state))
+                    {
+                        goto released;
+                    }
+                }
+                else if (state & WORKER_STATE_WOKEN)
+                {
+                    size_t next = (state & ~WORKER_STATE_WOKEN) + WORKER_ONE_SPINNER;
+                    if (recycler->TryUpdateWorkerState(next, state))
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    recycler->AdjustWorkerState(WORKER_ONE_SPINNER);
+                    break;
+                }
+            }
         }
 
     released:
-        Interlocked::Increment(&recycler->m_activeWorkers);
-
         bool blocking = recycler->IsBlockingPhase();
         if (blocking != boosted)
         {
@@ -1046,7 +1104,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
     // so an app thread may overshoot its quantum. Only low latency cares: otherwise a
     // compacting blocking GC dwarfs anything an app thread might overshoot here.
     // (while workers are active, low latency app threads help with card cleaning in short runs, see below)
-    bool canTakeBigChunks = IsWorkerThread() || m_activeWorkers == 0 || !IsLowLatencyMode();
+    bool canTakeBigChunks = IsWorkerThread() || ActiveWorkers() == 0 || !IsLowLatencyMode();
 
     if (canTakeBigChunks)
     {
@@ -1282,7 +1340,7 @@ bool SatoriRecycler::HelpOnce(bool waitForGC)
     if (gcState != GC_STATE_NONE)
     {
         if (gcState == GC_STATE_CONCURRENT &&
-            (waitForGC || SatoriUtil::IsPacingEnabled() || m_activeWorkers == 0) &&
+            (waitForGC || SatoriUtil::IsPacingEnabled() || ActiveWorkers() == 0) &&
             m_condemnedGeneration != 0)
         {
             int64_t start = minipal_hires_ticks();
@@ -1436,15 +1494,13 @@ void SatoriRecycler::ConcurrentWorkerFn()
         // Let a ready thread run meanwhile, if there is one on this CPU. App threads may need the CPU more than we do.
         // We may not get the CPU back for a whole quantum then, so do not count as active while we yield - if another
         // thread starts the blocking stage meanwhile, the blocking stage waits for the active workers to leave.
-        // We cannot take an invite while we yield either, so count as busy meanwhile. (see BusyWorkers)
+        // We cannot take an invite while we yield either, so count as busy-inactive meanwhile.
         // NB: the blocking stage changes the GC state before it waits for active workers, and we look at the state after
         //     we count as active again. Both sides have full fences in between, thus either the blocking stage waits for us,
         //     or we see the state change and leave without helping.
-        Interlocked::Increment(&m_busyInactiveWorkers);
-        Interlocked::Decrement(&m_activeWorkers);
+        AdjustWorkerState(WORKER_ONE_BUSY_INACTIVE - WORKER_ONE_ACTIVE);
         GCToOSInterface::YieldThread(0);
-        Interlocked::Increment(&m_activeWorkers);
-        Interlocked::Decrement(&m_busyInactiveWorkers);
+        AdjustWorkerState(WORKER_ONE_ACTIVE - WORKER_ONE_BUSY_INACTIVE);
 
         int64_t pollDeadline = minipal_hires_ticks() + m_osTicksPerMicro * 4;
         while (m_gcState == GC_STATE_CONCURRENT && minipal_hires_ticks() < pollDeadline)
@@ -1680,26 +1736,12 @@ int SatoriRecycler::MaxWorkers()
         }
     }
 
-    return workerCount;
-}
-
-// The workers that cannot take an invite now: the active workers and the busy workers that do not count as active.
-// A worker that runs the blocking stage does not count as active, so that it can wait for the helpers to leave,
-// and the poller does not count as active while it yields, so that the blocking stage does not wait for it.
-// A worker that times out uses this to decide whether it is the last one that could take a pending invite.
-// NB: the counts are read separately, so this can be off by one while a worker enters or leaves such a state.
-//     We read the active count first, and a worker that enters counts as busy before it stops counting as active,
-//     so it is counted at least once. Counting it twice can keep a worker that could leave.
-//     A worker that leaves can be missed, but it takes the invite when it gets back to the gate.
-int SatoriRecycler::BusyWorkers()
-{
-    int activeWorkers = VolatileLoad(&m_activeWorkers);
-    return activeWorkers + VolatileLoad(&m_busyInactiveWorkers);
+    return min(workerCount, static_cast<int>(WORKER_COUNT_MASK));
 }
 
 void SatoriRecycler::MaybeAskForHelp()
 {
-    if (m_activeWorkerFn && m_activeWorkers < MaxWorkers())
+    if (m_activeWorkerFn && ActiveWorkers() < MaxWorkers())
     {
         AskForHelp();
     }
@@ -1724,46 +1766,85 @@ void SatoriRecycler::AskForHelpAll()
 
 void SatoriRecycler::AskForHelpCore(bool wakeAll)
 {
-    bool signaled = !VolatileLoad(&m_gateSignaled) && Interlocked::CompareExchange(&m_gateSignaled, 1, 0) == 0;
+    bool wakeOne = false;
+    bool createWorker = false;
+    int maxWorkers = -1;
+
+    size_t state = VolatileLoad(&m_workerState);
+    for (;;)
+    {
+        size_t next = state | WORKER_STATE_SIGNALED;
+        wakeOne = false;
+        createWorker = false;
+
+        int total = WorkerTotal(state);
+        int active = WorkerActive(state);
+        int spinning = WorkerSpinning(state);
+        int busy = WorkerBusy(state);
+
+        if (wakeAll)
+        {
+            next |= WORKER_STATE_WOKEN;
+        }
+        else if (!(state & WORKER_STATE_SIGNALED))
+        {
+            // We are signaling the gate from 0 to 1. A spinning worker will see it; waking a sleeping one then
+            // would only make it spin and go back to sleep. A sleeping worker can exist only when total > busy + spinning.
+            if (spinning == 0 && total > busy && !(state & WORKER_STATE_WOKEN))
+            {
+                next |= WORKER_STATE_WOKEN;
+                wakeOne = true;
+            }
+        }
+
+        // If all registered workers are active, create another one up to MaxWorkers.
+        // NB: unlike WorkerBusy, this checks only active workers, so the poller looks idle while it yields, and so does
+        //     a worker that runs the blocking stage. The poller helps again right after the yield, and the pause has the
+        //     workers that the concurrent phases before it needed.
+        if (active >= total)
+        {
+            if (maxWorkers < 0)
+            {
+                maxWorkers = MaxWorkers();
+            }
+
+            if (total < maxWorkers)
+            {
+                next += WORKER_ONE_TOTAL + WORKER_ONE_BUSY_INACTIVE;
+                createWorker = true;
+            }
+        }
+
+        if (next == state)
+        {
+            if (wakeAll)
+            {
+                MemoryBarrier();
+            }
+
+            break;
+        }
+
+        if (TryUpdateWorkerState(next, state))
+        {
+            break;
+        }
+    }
+
     if (wakeAll)
     {
-        if (!m_workerWoken)
-        {
-            Interlocked::CompareExchange(&m_workerWoken, 1, 0);
-        }
-
         m_workerGate.WakeAll();
     }
-    else if (signaled)
+    else if (wakeOne)
     {
-        // we signaled the gate, but need to make sure a worker will see it, even if all workers have gone to sleep.
-        // A spinning worker will see it. Waking a sleeping one then would only make it spin and go back to sleep.
-        // NB: signaling the gate above is a full fence, and a spinning worker looks at the gate after it stops counting
-        //     as spinning, so either we see it spinning here or it sees the gate. (see WorkerThreadMainLoop)
-        // if there is no pending wake, lets wake one thread.
-        if (m_spinningWorkers == 0 &&
-            !m_workerWoken && Interlocked::CompareExchange(&m_workerWoken, 1, 0) == 0)
-        {
-            // wake can fold with other wakes, but the presence of wake ensures that something will wake up and check for work.
-            m_workerGate.WakeOne();
-        }
+        m_workerGate.WakeOne();
     }
 
-    // if all workers are busy, make another one, up to a limit.
-    // if workers are spining/sleeping, we will not add more workers.
-    // NB: unlike BusyWorkers, this looks only at the active workers, so the poller looks idle while it yields, and so does
-    //     a worker that runs the blocking stage. The poller helps again right after the yield, and the pause has the workers
-    //     that the concurrent phases before it needed. Adding more for the pause mostly adds CPU, as stages like relocation,
-    //     which copies memory, stop getting faster well before all CPUs help.
-    int totalWorkers = VolatileLoad(&m_totalWorkers);
-    if (VolatileLoad(&m_activeWorkers) >= totalWorkers &&
-        totalWorkers < MaxWorkers() &&
-        Interlocked::CompareExchange(&m_totalWorkers, totalWorkers + 1, totalWorkers) == totalWorkers)
+    if (createWorker)
     {
         if (!GCToEEInterface::CreateThread(WorkerThreadMainLoop, this, false, "Satori GC Worker Thread"))
         {
-            Interlocked::Decrement(&m_totalWorkers);
-            return;
+            AdjustWorkerState(static_cast<size_t>(0) - (WORKER_ONE_TOTAL + WORKER_ONE_BUSY_INACTIVE));
         }
     }
 }
@@ -2185,11 +2266,9 @@ void SatoriRecycler::BlockingCollectImpl()
     m_activeWorkerFn = nullptr;
     if (IsWorkerThread())
     {
-        // do not consider ourselves a worker to not wait forever when we need workers to leave.
+        // do not consider ourselves active to not wait forever when we need workers to leave.
         // We still cannot take an invite, so a worker that times out must not leave it to us.
-        // NB: count as busy before we stop counting as active, so that we are not seen as idle meanwhile. (see BusyWorkers)
-        Interlocked::Increment(&m_busyInactiveWorkers);
-        Interlocked::Decrement(&m_activeWorkers);
+        AdjustWorkerState(WORKER_ONE_BUSY_INACTIVE - WORKER_ONE_ACTIVE);
     }
     else
     {
@@ -2197,7 +2276,7 @@ void SatoriRecycler::BlockingCollectImpl()
         MemoryBarrier();
     }
 
-    while (m_activeWorkers > 0)
+    while (ActiveWorkers() > 0)
     {
         YieldProcessor();
     }
@@ -2313,8 +2392,7 @@ void SatoriRecycler::BlockingCollectImpl()
     {
         // interlocked because even though we saw no workers after m_activeWorkerFn was reset,
         // some delayed workers may later still come and look for work.
-        Interlocked::Increment(&m_activeWorkers);
-        Interlocked::Decrement(&m_busyInactiveWorkers);
+        AdjustWorkerState(WORKER_ONE_ACTIVE - WORKER_ONE_BUSY_INACTIVE);
     }
 
     m_gcCount[0]++;
@@ -2442,12 +2520,12 @@ void SatoriRecycler::RunWithHelp(void(SatoriRecycler::* method)())
     {
         (this->*method)();
         YieldProcessor();
-    } while (m_activeWorkers > 0);
+    } while (ActiveWorkers() > 0);
 
     m_activeWorkerFn = nullptr;
     // make sure everyone sees the new Fn before waiting for workers to drain.
     MemoryBarrier();
-    while (m_activeWorkers > 0)
+    while (ActiveWorkers() > 0)
     {
         // TUNING: are we wasting too many cycles here?
         //         should we find something more useful to do than mmpause,
@@ -2812,7 +2890,7 @@ bool SatoriRecycler::MarkDemotedAndDrainQueuesConcurrent(int64_t deadline)
 
     // Going through demoted could be contentious.
     // If there are workers, let workers do that.
-    if (IsWorkerThread() || m_activeWorkers == 0)
+    if (IsWorkerThread() || ActiveWorkers() == 0)
     {
         // in blocking case we go through demoted together with marking all stacks
         // in concurrent case we do it here, since going through demoted does not need EE stopped.
@@ -7130,7 +7208,7 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
 
     // Sweeping and returning could be contentious.
     // If there are workers and we are in a low latency mode, do not participate.
-    if (isWorkerGCThread || m_activeWorkers <= 0 || !m_isLowLatencyMode)
+    if (isWorkerGCThread || ActiveWorkers() <= 0 || !m_isLowLatencyMode)
     {
         // ignore deadline on worker threads, we can't do anything else anyways.
         bool hasDeadline = !isWorkerGCThread && deadline;

@@ -439,21 +439,18 @@ private:
 
     SatoriGate m_workerGate;
 
-    // Idle workers poll this while spinning. Keep it on a cache line of its own, away from the counters
-    // below, which are updated with interlocked operations. (the next field starts a new line)
+    // Worker pool coordination state packed into one cache-line-isolated 64-bit word so transitions
+    // across counters and gate flags are atomic:
+    //   bits  0..14: active workers (running m_activeWorkerFn; blocking phases wait for this to reach 0)
+    //   bits 15..29: spinning workers (polling m_workerState; invites skip WakeOne while non-zero)
+    //   bits 30..44: busy-inactive workers (spawning, poller yielding, or worker running the blocking stage)
+    //   bits 45..59: total registered worker threads
+    //   bit  60:     gate signaled (an invite is pending)
+    //   bit  61:     worker woken (a wake is in flight on m_workerGate)
     DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)
-    volatile int m_gateSignaled;
+    volatile size_t m_workerState;
 
     DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)
-    volatile int m_workerWoken;
-    volatile int m_activeWorkers;
-    volatile int m_totalWorkers;
-    // Workers that spin waiting for the gate. While there are some, an invite does not need to wake a sleeping worker.
-    volatile int m_spinningWorkers;
-    // Busy workers that do not count as active, so that the blocking stage does not wait for them: a worker thread
-    // that runs the blocking stage and the poller while it yields. They cannot take an invite either. (see BusyWorkers)
-    volatile int m_busyInactiveWorkers;
-
     void(SatoriRecycler::* volatile m_activeWorkerFn)();
 
     int64_t m_noWorkSince;
@@ -677,9 +674,83 @@ private:
     template <bool isConservative>
     static void MarkFnConcurrent(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags);
 
+    static_assert(sizeof(size_t) == 8, "Satori requires 64-bit size_t");
+    static constexpr int WORKER_COUNT_BITS = 15;
+    static constexpr size_t WORKER_COUNT_MASK = (static_cast<size_t>(1) << WORKER_COUNT_BITS) - 1;
+    static constexpr int WORKER_ACTIVE_SHIFT = 0;
+    static constexpr int WORKER_SPINNING_SHIFT = WORKER_COUNT_BITS;
+    static constexpr int WORKER_BUSY_INACTIVE_SHIFT = WORKER_COUNT_BITS * 2;
+    static constexpr int WORKER_TOTAL_SHIFT = WORKER_COUNT_BITS * 3;
+
+    static constexpr size_t WORKER_ONE_ACTIVE = static_cast<size_t>(1) << WORKER_ACTIVE_SHIFT;
+    static constexpr size_t WORKER_ONE_SPINNER = static_cast<size_t>(1) << WORKER_SPINNING_SHIFT;
+    static constexpr size_t WORKER_ONE_BUSY_INACTIVE = static_cast<size_t>(1) << WORKER_BUSY_INACTIVE_SHIFT;
+    static constexpr size_t WORKER_ONE_TOTAL = static_cast<size_t>(1) << WORKER_TOTAL_SHIFT;
+    static constexpr size_t WORKER_STATE_SIGNALED = static_cast<size_t>(1) << (WORKER_COUNT_BITS * 4);
+    static constexpr size_t WORKER_STATE_WOKEN = static_cast<size_t>(1) << (WORKER_COUNT_BITS * 4 + 1);
+    static constexpr size_t WORKER_VALID_BITS = (static_cast<size_t>(1) << (WORKER_COUNT_BITS * 4 + 2)) - 1;
+
+    FORCEINLINE static int WorkerActive(size_t state)
+    {
+        return static_cast<int>((state >> WORKER_ACTIVE_SHIFT) & WORKER_COUNT_MASK);
+    }
+
+    FORCEINLINE static int WorkerSpinning(size_t state)
+    {
+        return static_cast<int>((state >> WORKER_SPINNING_SHIFT) & WORKER_COUNT_MASK);
+    }
+
+    FORCEINLINE static int WorkerBusyInactive(size_t state)
+    {
+        return static_cast<int>((state >> WORKER_BUSY_INACTIVE_SHIFT) & WORKER_COUNT_MASK);
+    }
+
+    FORCEINLINE static int WorkerTotal(size_t state)
+    {
+        return static_cast<int>((state >> WORKER_TOTAL_SHIFT) & WORKER_COUNT_MASK);
+    }
+
+    FORCEINLINE static int WorkerBusy(size_t state)
+    {
+        return WorkerActive(state) + WorkerBusyInactive(state);
+    }
+
+    FORCEINLINE static void ValidateWorkerState(size_t state)
+    {
+        _ASSERTE((state & ~WORKER_VALID_BITS) == 0);
+        _ASSERTE(WorkerActive(state) + WorkerSpinning(state) + WorkerBusyInactive(state) <= WorkerTotal(state));
+    }
+
+    FORCEINLINE int ActiveWorkers()
+    {
+        return WorkerActive(VolatileLoad(&m_workerState));
+    }
+
+    FORCEINLINE size_t AdjustWorkerState(size_t delta)
+    {
+        size_t prev = Interlocked::ExchangeAdd64(&m_workerState, delta);
+        ValidateWorkerState(prev);
+        ValidateWorkerState(prev + delta);
+        return prev;
+    }
+
+    FORCEINLINE bool TryUpdateWorkerState(size_t next, size_t& state)
+    {
+        ValidateWorkerState(state);
+        ValidateWorkerState(next);
+        size_t prev = Interlocked::CompareExchange(&m_workerState, next, state);
+        if (prev == state)
+        {
+            return true;
+        }
+
+        ValidateWorkerState(prev);
+        state = prev;
+        return false;
+    }
+
     static void WorkerThreadMainLoop(void* param);
     int MaxWorkers();
-    int BusyWorkers();
     int64_t HelpQuantumTimeStampTicks();
     int64_t HelpQuantumOsTicks();
     void AskForHelp();
