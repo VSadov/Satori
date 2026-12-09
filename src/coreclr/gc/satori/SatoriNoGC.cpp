@@ -28,6 +28,7 @@
 
 #include "gcenv.h"
 #include "../env/gcenv.os.h"
+#include "../gcenv.inl"
 
 #include "SatoriHeap.h"
 #include "SatoriPage.h"
@@ -58,11 +59,12 @@
 //    allocated than requested, however many threads hold unused refills. (see TakeNoGcSmallSlack)
 //
 // Deliberate differences from the stock GC:
-//  - On a warm heap, or on a small cold shortfall that fits within a 1 ms in-pause commit budget on existing pages, the start takes no GC
-//    and a single short confirmation pause; it also need not block that pause on trimmer acknowledgement when warm free surplus already covers
-//    one in-flight trim run (TRIM_RUN_GRANULES). Larger shortfalls or heap growth resume the runtime to prepare outside the pause before
-//    rechecking in a confirmation pause. Collection counts change only if preparation had to fall back to the single full blocking GC retry.
-//    It also does not suspend the runtime to deliver a callback.
+//  - In the first confirmed quiet pause, trimmer acknowledgement and cold precommit on existing pages share one soft 1 ms budget;
+//    when the trimmer has acknowledged its stop and usable space meets the target, the start takes one short pause and no GC.
+//    Otherwise the runtime resumes once in NOGC_ENTERING to finish trimmer acknowledgement cooperatively, snapshot the deficit,
+//    and prepare that deficit once (growing pages if needed) without holding private claims across resumes, followed by a second
+//    quiet pause that commits any remaining residual on existing pages with no time cap. Collection counts change only if preparation
+//    had to fall back to the single full blocking GC retry. It also does not suspend the runtime to deliver a callback.
 //  - The first global GC after a region is a full GC, whatever was requested. In exchange the barrier marks no cards during the region.
 //    The stock GC instead treats the start as a full blocking GC. Satori defers the full GC until after the region, and runs it
 //    concurrently whenever it would run any other full GC concurrently.
@@ -93,32 +95,63 @@ void SatoriRecycler::InitializeNoGc()
     m_finalizerWork = nullptr;
 }
 
-// Counts whole free-and-warm granules across the pages (popcount over m_freeBitmap & m_warmBitmap, no locks or header reads), up to `target`.
-size_t SatoriAllocator::CountWarmFreeGranules(size_t target)
+#if _DEBUG
+struct SatoriNoGcTestState
 {
-    if (target == 0)
+    int64_t Pause1StepBudget;
+    int64_t SimulatedTrimmerAckPolls;
+    int64_t Pause2CommitSpinUs;
+    int64_t FailColdCommits;
+    int64_t FailPageAdds;
+    int64_t SignalAfterOutsidePrep;
+    int64_t OutsidePrepReached;
+    int64_t ResumeToPause2;
+
+    int64_t QuietPrepPauses;
+    int64_t ActivatedInPause;
+    int64_t ColdCommitsPause1;
+    int64_t ColdCommitsOutsidePause;
+    int64_t ColdCommitsPause2;
+    int64_t PageAddsSucceeded;
+    int64_t PageAddsFailed;
+    int64_t FallbackFullGcs;
+    int64_t TargetGranules;
+    int64_t CachedAtFirstCount;
+    int64_t UsableAfterOutsidePrep;
+    int64_t UsableAtPause2Start;
+    int64_t UsableAtActivation;
+    int64_t Pause2ElapsedUs;
+    int64_t TrimmerWorkDuringActive;
+};
+
+static SatoriNoGcTestState* s_noGcTestState = nullptr;
+static int s_noGcTestEnabled = -1;
+
+static bool IsNoGcTestHookEnabled()
+{
+    if (s_noGcTestEnabled < 0)
     {
-        return 0;
+        int64_t raw = 0;
+        s_noGcTestEnabled = (GCToEEInterface::GetIntConfigValue("SatoriNoGcTest", nullptr, &raw) && raw == 1) ? 1 : 0;
     }
 
-    size_t count = 0;
-    m_heap->ForEachPageFrom(0,
-        [&](SatoriPage* page)
-        {
-            count += page->CountWarmFreeGranules(target - count);
-            return count >= target;
-        }
-    );
-
-    return min(count, target);
+    return s_noGcTestEnabled == 1;
 }
+
+void SatoriNoteTrimmerActivePass(bool isNoGcActive)
+{
+    _ASSERTE(!isNoGcActive);
+    if (isNoGcActive && s_noGcTestState != nullptr)
+    {
+        Interlocked::ExchangeAdd64(&s_noGcTestState->TrimmerWorkDuringActive, (int64_t)1);
+    }
+}
+#endif
 
 // Counts distinct ordinary granules that are already committed in full, up to `target`:
 //  1. The regions in the cache, by the count of the cache. Only regions that are committed in full are cached. (see TryCacheRegion)
-//  2. Only if still below `target`, whole free-and-warm granules across the pages.
-// A cached region has its free bit clear, so the two sets are disjoint once the trimmer is stopped.
-// While trimmer acknowledgement is still pending, an idle pass may drain cached regions into free warm granules,
-// so callers must use CountWarmFreeGranules instead to avoid counting one granule twice.
+//  2. Only if still below `target`, whole free-and-warm granules across the pages (popcount over m_freeBitmap & m_warmBitmap).
+// A cached region has its free bit clear, so the two sets are disjoint once the trimmer has acknowledged its stop.
 size_t SatoriAllocator::CountUsableGranules(size_t target)
 {
     if (target == 0)
@@ -127,9 +160,21 @@ size_t SatoriAllocator::CountUsableGranules(size_t target)
     }
 
     size_t count = m_regionCacheCount;
+#if _DEBUG
+    if (s_noGcTestState != nullptr && s_noGcTestState->CachedAtFirstCount < 0)
+    {
+        s_noGcTestState->CachedAtFirstCount = (int64_t)count;
+    }
+#endif
     if (count < target)
     {
-        count += CountWarmFreeGranules(target - count);
+        m_heap->ForEachPageFrom(0,
+            [&](SatoriPage* page)
+            {
+                count += page->CountWarmFreeGranules(target - count);
+                return count >= target;
+            }
+        );
     }
 
     return min(count, target);
@@ -137,17 +182,24 @@ size_t SatoriAllocator::CountUsableGranules(size_t target)
 
 // Commits one cold granule from an existing page and publishes it warm and free, without formatting a region,
 // waiting on m_pageAddLock, or growing the heap.
-bool SatoriAllocator::TryPrecommitColdGranule(size_t& pageHint)
+bool SatoriAllocator::TryPrecommitColdGranule(size_t& pageHint, bool& outOfMemory)
 {
+    outOfMemory = false;
+#if _DEBUG
+    if (s_noGcTestState != nullptr && s_noGcTestState->FailColdCommits > 0)
+    {
+        s_noGcTestState->FailColdCommits--;
+        outOfMemory = true;
+        return false;
+    }
+#endif
+
     bool committed = false;
-    bool outOfMemory = false;
     m_heap->ForEachPageFrom(pageHint,
         [&](SatoriPage* page)
         {
-            size_t granule = page->TryClaimAndPrecommitGranule(/* warmOnly */ false, outOfMemory);
-            if (granule != SIZE_MAX)
+            if (page->TryPrecommitColdGranule(outOfMemory))
             {
-                page->PublishClaimedWarmGranule(granule);
                 pageHint = ((size_t)page >> Satori::PAGE_BITS) - 1;
                 committed = true;
                 return true;
@@ -160,138 +212,155 @@ bool SatoriAllocator::TryPrecommitColdGranule(size_t& pageHint)
     return committed;
 }
 
-// Prepares claimed warm granules for any shortfall below `target` without formatting SatoriRegion instances.
-// Called outside the pause only after a quiet pause has closed GC admission, drained admitted collections, and put
-// the trimmer's stop request in force while m_noGcState == NOGC_ENTERING, so holding claimed unformatted granules
-// cannot race VerifyGranules or be decommitted, and concurrent mutators cannot consume the newly committed shortfall
-// before the confirmation pause publishes it warm/free and activates the region.
-bool SatoriAllocator::TryPrepareNoGcGranules(size_t target, bool claimWarm, bool countCache, NoGcClaimedGranule* claimed, size_t& heldCount)
+// Prepares `deficit` granules once while the runtime runs, publishing each granule as warm and free right away
+// without formatting SatoriRegion instances or holding private claims across resumes.
+void SatoriAllocator::PrepareNoGcGranules(size_t deficit)
 {
-    for (int batch = 0; batch < 4; batch++)
+    size_t remaining = deficit;
+    size_t pageHint = 0;
+    size_t remainingAtLastPageAdd = SIZE_MAX;
+    size_t unproductivePageAdds = 0;
+    static const size_t maxUnproductivePageAdds = 3;
+
+    while (remaining > 0)
     {
-        if (claimWarm && heldCount < target)
+        int32_t pageAddsCompleted = VolatileLoad(&m_pageAddsCompleted);
+        bool outOfMemory = false;
+
+        while (remaining > 0 && TryPrecommitColdGranule(pageHint, outOfMemory))
         {
-            bool warmOom = false;
-            m_heap->ForEachPageFrom(0,
-                [&](SatoriPage* page)
-                {
-                    while (heldCount < target)
-                    {
-                        size_t granule = page->TryClaimAndPrecommitGranule(/* warmOnly */ true, warmOom);
-                        if (granule == SIZE_MAX)
-                        {
-                            break;
-                        }
-
-                        claimed[heldCount++] = { page, granule };
-                        GCToEEInterface::GcPoll();
-                    }
-
-                    return heldCount == target || warmOom;
-                }
-            );
-
-            if (warmOom)
+            remaining--;
+#if _DEBUG
+            if (s_noGcTestState != nullptr)
             {
-                return CountUsableGranules(target - heldCount) + heldCount >= target;
+                s_noGcTestState->ColdCommitsOutsidePause++;
+            }
+#endif
+            GCToEEInterface::GcPoll();
+        }
+
+        if (remaining == 0 || outOfMemory)
+        {
+            return;
+        }
+
+        auto creditExternalRegularPageAdds = [&](uint32_t externalAdds)
+        {
+            if (externalAdds != 0 && SatoriUtil::CommitGranularity() > Satori::REGION_SIZE_GRANULARITY)
+            {
+                // With page-sized commit granularity, every regular page is committed in full upfront;
+                // the thread that added it claims at most one normal granule under m_pageAddLock.
+                size_t warmPerRegularPage =
+                    ((Satori::PAGE_SIZE_GRANULARITY - Satori::PAGE_SIZE_GRANULARITY / Satori::BYTES_PER_CARD_BYTE) >> Satori::REGION_BITS) - 1;
+                size_t warmAdded = warmPerRegularPage * externalAdds;
+                if (warmAdded / externalAdds != warmPerRegularPage)
+                {
+                    warmAdded = SIZE_MAX;
+                }
+
+                remaining -= min(remaining, warmAdded);
+            }
+        };
+
+        int32_t currentPageAdds = VolatileLoad(&m_pageAddsCompleted);
+        if (currentPageAdds != pageAddsCompleted)
+        {
+            creditExternalRegularPageAdds((uint32_t)(currentPageAdds - pageAddsCompleted));
+            if (remaining == 0)
+            {
+                return;
             }
         }
 
-        size_t usable = (countCache && heldCount < target) ? CountUsableGranules(target - heldCount) : 0;
-        if (usable + heldCount >= target)
+        if (remaining == remainingAtLastPageAdd)
         {
-            return true;
+            if (++unproductivePageAdds >= maxUnproductivePageAdds)
+            {
+                return;
+            }
+        }
+        else
+        {
+            unproductivePageAdds = 0;
+            remainingAtLastPageAdd = remaining;
         }
 
-        size_t remaining = target - (usable + heldCount);
-        while (remaining > 0)
+        if (currentPageAdds != pageAddsCompleted)
         {
-            int32_t pageAddsCompleted = VolatileLoad(&m_pageAddsCompleted);
-            bool outOfMemory = false;
-            bool madeProgress = false;
+            continue;
+        }
 
-            m_heap->ForEachPageFrom(0,
-                [&](SatoriPage* page)
-                {
-                    while (remaining > 0)
-                    {
-                        size_t granule = page->TryClaimAndPrecommitGranule(/* warmOnly */ false, outOfMemory);
-                        if (granule == SIZE_MAX)
-                        {
-                            break;
-                        }
-
-                        claimed[heldCount++] = { page, granule };
-                        remaining--;
-                        madeProgress = true;
-                        GCToEEInterface::GcPoll();
-                    }
-
-                    return remaining == 0 || outOfMemory;
-                }
-            );
-
-            if (remaining == 0)
+        bool locked = m_pageAddLock.TryEnterFor(Satori::PAGE_ADD_LOCK_TIMEOUT_MS);
+        bool escaped = false;
+        while (!locked && m_pageAddsCompleted == pageAddsCompleted)
+        {
+            GCToEEInterface::GcPoll();
+            if (Interlocked::CompareExchange(&m_pageAddEscapee, 1, 0) == 0)
             {
+                escaped = true;
                 break;
             }
 
-            if (outOfMemory)
-            {
-                return CountUsableGranules(target - heldCount) + heldCount >= target;
-            }
+            locked = m_pageAddLock.TryEnterFor(Satori::PAGE_ADD_LOCK_TIMEOUT_MS);
+        }
 
-            if (madeProgress)
-            {
-                continue;
-            }
+        int32_t completedAfterWait = VolatileLoad(&m_pageAddsCompleted);
+        if (completedAfterWait != pageAddsCompleted)
+        {
+            LeavePageAdd(locked, escaped);
+            creditExternalRegularPageAdds((uint32_t)(completedAfterWait - pageAddsCompleted));
+            continue;
+        }
 
-            bool locked = m_pageAddLock.TryEnterFor(Satori::PAGE_ADD_LOCK_TIMEOUT_MS);
-            bool escaped = false;
-            while (!locked && m_pageAddsCompleted == pageAddsCompleted)
-            {
-                GCToEEInterface::GcPoll();
-                if (Interlocked::CompareExchange(&m_pageAddEscapee, 1, 0) == 0)
-                {
-                    escaped = true;
-                    break;
-                }
-
-                locked = m_pageAddLock.TryEnterFor(Satori::PAGE_ADD_LOCK_TIMEOUT_MS);
-            }
-
-            if (m_pageAddsCompleted != pageAddsCompleted)
-            {
-                LeavePageAdd(locked, escaped);
-                continue;
-            }
-
-            _ASSERTE(locked != escaped);
-            SatoriPage* page = nullptr;
-            bool added = m_heap->TryAddRegularPage(page);
+        _ASSERTE(locked != escaped);
+        SatoriPage* newPage = nullptr;
+        bool added = false;
+#if _DEBUG
+        if (s_noGcTestState != nullptr && s_noGcTestState->FailPageAdds > 0)
+        {
+            s_noGcTestState->FailPageAdds--;
+            s_noGcTestState->PageAddsFailed++;
+        }
+        else
+#endif
+        {
+            added = m_heap->TryAddRegularPage(newPage);
             if (added)
             {
                 Interlocked::Increment(&m_pageAddsCompleted);
+#if _DEBUG
+                if (s_noGcTestState != nullptr)
+                {
+                    s_noGcTestState->PageAddsSucceeded++;
+                }
+#endif
             }
-
-            LeavePageAdd(locked, escaped);
-            GCToEEInterface::GcPoll();
-
-            if (!added)
+#if _DEBUG
+            else if (s_noGcTestState != nullptr)
             {
-                return CountUsableGranules(target - heldCount) + heldCount >= target;
+                s_noGcTestState->PageAddsFailed++;
             }
+#endif
+        }
 
-            if (SatoriUtil::CommitGranularity() > Satori::REGION_SIZE_GRANULARITY)
-            {
-                // The new page's granules are already warm; re-evaluate or claim them at the top of the loop.
-                batch--;
-                break;
-            }
+        LeavePageAdd(locked, escaped);
+        GCToEEInterface::GcPoll();
+
+        if (!added)
+        {
+            return;
+        }
+
+        if (newPage != nullptr)
+        {
+            size_t warmAdded = newPage->InitialWarmGranuleCount();
+            remaining -= min(remaining, warmAdded);
+        }
+        else
+        {
+            creditExternalRegularPageAdds(1);
         }
     }
-
-    return true;
 }
 
 // x 1.05, as the stock GC scales its budgets. Returns false on overflow.
@@ -333,6 +402,35 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
 
     // The caller is in the cooperative mode.
     EnterNoGcLockCooperative();
+#if _DEBUG
+    if (s_noGcTestState == nullptr && IsNoGcTestHookEnabled() && lohSizeKnown && totalSize == ((uint64_t)1 << 61))
+    {
+        s_noGcTestState = (SatoriNoGcTestState*)(uintptr_t)lohSize;
+        s_noGcTestState->TargetGranules = -1;
+        m_noGcLock.Leave();
+        return start_no_gc_no_memory;
+    }
+
+    SatoriNoGcTestState* testState = s_noGcTestState;
+    if (testState != nullptr)
+    {
+        testState->OutsidePrepReached = 0;
+        testState->QuietPrepPauses = 0;
+        testState->ActivatedInPause = 0;
+        testState->ColdCommitsPause1 = 0;
+        testState->ColdCommitsOutsidePause = 0;
+        testState->ColdCommitsPause2 = 0;
+        testState->PageAddsSucceeded = 0;
+        testState->PageAddsFailed = 0;
+        testState->FallbackFullGcs = 0;
+        testState->TargetGranules = 0;
+        testState->CachedAtFirstCount = -1;
+        testState->UsableAfterOutsidePrep = 0;
+        testState->UsableAtPause2Start = 0;
+        testState->UsableAtActivation = 0;
+        testState->Pause2ElapsedUs = 0;
+    }
+#endif
     if (m_noGcState == NOGC_ACTIVE)
     {
         // Same as the stock GC: a nested start fails and ends the region in progress.
@@ -362,6 +460,12 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     size_t smallSlack = smallAllowance != 0 ? smallInitial - requestedSmall : Satori::PACE_BUDGET / 2;
 
     size_t regions = NoGcRegionsForAllowance(smallInitial) + NoGcRegionsForAllowance(largeAllowance);
+#if _DEBUG
+    if (testState != nullptr)
+    {
+        testState->TargetGranules = (int64_t)regions;
+    }
+#endif
     if (regions > physicalLimit / Satori::REGION_SIZE_GRANULARITY)
     {
         m_noGcLock.Leave();
@@ -369,19 +473,39 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     }
 
     SatoriAllocator* allocator = m_heap->Allocator();
-    static const size_t InlineClaimCapacity = 64;
-    SatoriAllocator::NoGcClaimedGranule inlineClaims[InlineClaimCapacity];
-    SatoriAllocator::NoGcClaimedGranule* heapClaims = nullptr;
-    SatoriAllocator::NoGcClaimedGranule* claims = inlineClaims;
 
-    auto releaseClaims = [&](size_t& count)
+    auto activateNoGc = [&](int pauseOrdinal)
     {
-        for (size_t i = 0; i < count; i++)
+        _ASSERTE(m_gcState == GC_STATE_NONE && m_deferredSweepCount == 0);
+        _ASSERTE(!m_trimmer.IsActive());
+        _ASSERTE(allocator->CountUsableGranules(regions) >= regions);
+#if _DEBUG
+        if (testState != nullptr)
         {
-            claims[i].Page->PublishClaimedWarmGranule(claims[i].Granule);
+            testState->UsableAtActivation = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
+            testState->ActivatedInPause = pauseOrdinal;
         }
+#else
+        (void)pauseOrdinal;
+#endif
 
-        count = 0;
+        SkipCardsUntilFullGc();
+#if _DEBUG
+        // Checked builds start the finalization queue small to exercise overflow, which forces a full GC and ends a region.
+        m_heap->FinalizationQueue()->EnsureDefaultSize();
+#endif
+        m_noGcSequence++;
+        m_noGcSmallAllowance = (int64_t)smallAllowance;
+        m_noGcLargeAllowance = (int64_t)largeAllowance;
+        m_noGcSmallWithheld = m_noGcLargeWithheld = 0;
+        // Any charge or refund of a previous region completed before this pause.
+        m_noGcSmallRemaining = (int64_t)smallInitial;
+        m_noGcLargeRemaining = (int64_t)largeAllowance;
+        m_noGcSmallSlack = (int64_t)ALIGN_DOWN(smallSlack, Satori::OBJECT_ALIGNMENT);
+        m_noGcCallback = nullptr;
+        m_noGcEndStatus = end_no_gc_success;
+
+        Interlocked::Exchange(&m_noGcState, NOGC_ACTIVE);
     };
 
     bool collected = false;
@@ -392,12 +516,8 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         // (see TryStartGC and SatoriAllocator::GatedThreadLocalCollectAndRetry)
         Interlocked::Exchange(&m_noGcState, NOGC_ENTERING);
 
-        bool activated = false;
         int inFlightGcPauses = 0;
-        int prepPasses = 0;
-        const int maxPrepPasses = 3;
-        size_t heldCount = 0;
-
+        int64_t pauseStart = 0;
         while (true)
         {
             // Help any admitted collection or deferred sweep finish outside the pause, and poll so a blocking GC can suspend us.
@@ -415,19 +535,18 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
                 }
             }
 
-            // SuspendEE does not stop the native trimmer thread.
+            // Ask the trimmer to stop before SuspendEE so its acknowledgement can overlap the rendezvous.
             m_trimmer.SetStopSuggested();
 
             // A thread that passed an admission check before admission closed cannot reach a safe point until its global collection has
             // started (the CAS in TryStartGC) or its thread-local collection has finished. Like other suspensions that are not GCs,
             // suspend "for GC prep". (see SatoriGC::GetTotalAllocatedBytesPrecise)
             GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
-            int64_t pauseStart = SatoriUtil::GetTimeStamp();
+            pauseStart = SatoriUtil::GetTimeStamp();
             pauses++;
 
             if (m_gcState != GC_STATE_NONE || m_deferredSweepCount != 0)
             {
-                _ASSERTE(heldCount == 0);
                 GCToEEInterface::RestartEE(/* bFinishedGC */ false);
                 inFlightGcPauses++;
                 // A second pause finding a GC in flight would mean that something polls between an admission check and what it admits.
@@ -435,158 +554,215 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
                 continue;
             }
 
-            // Re-stop the trimmer if a racing GC re-enabled it before finishing. With admission closed and no GC running,
-            // nothing can re-enable the trimmer across any remaining resumes, so at most one in-flight run (TRIM_RUN_GRANULES) can finish.
-            m_trimmer.SetStopSuggested();
-
-            int64_t commitDeadline = pauseStart + m_timeStampTicksPerMilli;
-            size_t needed = regions > heldCount ? regions - heldCount : 0;
-            size_t pendingWarmTarget = needed <= SIZE_MAX - Satori::TRIM_RUN_GRANULES ?
-                needed + Satori::TRIM_RUN_GRANULES : SIZE_MAX;
-            size_t pageHint = 0;
-            bool haveStoppedCount = false;
-            size_t stoppedUsable = 0;
-            size_t pendingUsableUpperBound = 0;
-
-            auto hasEnoughHeadroom = [&]()
-            {
-                if (needed == 0)
-                {
-                    return true;
-                }
-
-                if (!m_trimmer.IsActive())
-                {
-                    if (!haveStoppedCount)
-                    {
-                        stoppedUsable = allocator->CountUsableGranules(needed);
-                        haveStoppedCount = true;
-                    }
-
-                    return stoppedUsable >= needed;
-                }
-
-                // Read the cache count (acquire) before free bitmaps: DrainRegionCache decrements the count before freeing,
-                // so cacheBefore + warmFree may double-count (unsafe to activate on) but never undercounts (safe to rule out a real shortfall).
-                // Held claims have their seen-free bits cleared and cannot be taken by an in-flight trim run.
-                size_t cacheBefore = allocator->CachedRegionCount();
-                size_t warmFree = allocator->CountWarmFreeGranules(pendingWarmTarget);
-                pendingUsableUpperBound = warmFree <= SIZE_MAX - cacheBefore ? warmFree + cacheBefore : SIZE_MAX;
-                return warmFree >= pendingWarmTarget;
-            };
-
-            bool ready = hasEnoughHeadroom();
-            while (!ready && SatoriUtil::GetTimeStamp() - commitDeadline < 0)
-            {
-                if (!haveStoppedCount)
-                {
-                    if (!m_trimmer.IsActive())
-                    {
-                        ready = hasEnoughHeadroom();
-                        continue;
-                    }
-
-                    m_trimmer.SetStopSuggested();
-                    // Failure of the pending-stop surplus check is not proof of a real shortfall: only commit cold granules
-                    // while stop is pending when even the upper bound (including cached regions) is below `needed`.
-                    if (pendingUsableUpperBound >= needed)
-                    {
-                        YieldProcessor();
-                        if (pendingUsableUpperBound >= pendingWarmTarget || !m_trimmer.IsActive())
-                        {
-                            ready = hasEnoughHeadroom();
-                        }
-
-                        continue;
-                    }
-                }
-
-                if (!allocator->TryPrecommitColdGranule(pageHint))
-                {
-                    break;
-                }
-
-                if (haveStoppedCount)
-                {
-                    stoppedUsable++;
-                }
-
-                ready = hasEnoughHeadroom();
-            }
-
-            if (ready)
-            {
-                releaseClaims(heldCount);
-                _ASSERTE(!m_trimmer.IsActive() ?
-                    allocator->CountUsableGranules(regions) >= regions :
-                    allocator->CountWarmFreeGranules(regions) >= regions);
-
-                SkipCardsUntilFullGc();
-#if _DEBUG
-                // Checked builds start the finalization queue small to exercise overflow, which forces a full GC and ends a region.
-                m_heap->FinalizationQueue()->EnsureDefaultSize();
-#endif
-                m_noGcSequence++;
-                m_noGcSmallAllowance = (int64_t)smallAllowance;
-                m_noGcLargeAllowance = (int64_t)largeAllowance;
-                m_noGcSmallWithheld = m_noGcLargeWithheld = 0;
-                // Any charge or refund of a previous region completed before this pause.
-                m_noGcSmallRemaining = (int64_t)smallInitial;
-                m_noGcLargeRemaining = (int64_t)largeAllowance;
-                m_noGcSmallSlack = (int64_t)ALIGN_DOWN(smallSlack, Satori::OBJECT_ALIGNMENT);
-                m_noGcCallback = nullptr;
-                m_noGcEndStatus = end_no_gc_success;
-
-                Interlocked::Exchange(&m_noGcState, NOGC_ACTIVE);
-                activated = true;
-            }
-
-            GCToEEInterface::RestartEE(/* bFinishedGC */ false);
-            if (activated || prepPasses >= maxPrepPasses)
-            {
-                break;
-            }
-
-            if (regions > InlineClaimCapacity && heapClaims == nullptr)
-            {
-                heapClaims = new (nothrow) SatoriAllocator::NoGcClaimedGranule[regions];
-                if (heapClaims == nullptr)
-                {
-                    break;
-                }
-
-                claims = heapClaims;
-            }
-
-            // Pass 0 commits only the cold shortfall. If concurrent mutators drained warm granules before the recheck pause,
-            // later passes also claim existing warm granules so headroom converges without over-committing.
-            bool claimWarm = prepPasses > 0;
-            bool countCache = prepPasses < 2;
-            if (!allocator->TryPrepareNoGcGranules(regions, claimWarm, countCache, claims, heldCount))
-            {
-                break;
-            }
-
-            prepPasses++;
+            break;
         }
 
+#if _DEBUG
+        if (testState != nullptr)
+        {
+            testState->QuietPrepPauses++;
+        }
+#endif
+
+        // First confirmed quiet pause: trimmer acknowledgement and cold precommit share one soft 1 ms budget from pauseStart.
+        // Reassert the stop in case a racing GC re-enabled the trimmer before finishing; with admission closed and no GC running,
+        // nothing can re-enable the trimmer until this attempt activates or unwinds.
+        m_trimmer.SetStopSuggested();
+        int64_t deadline = pauseStart + m_timeStampTicksPerMilli;
+        bool activated = false;
+        bool trimmerStopped = false;
+#if _DEBUG
+        int64_t stepsLeft = testState != nullptr ? testState->Pause1StepBudget : 0;
+        bool useStepBudget = stepsLeft > 0;
+        if (useStepBudget)
+        {
+            m_trimmer.WaitForStop(/* cooperative */ false);
+            trimmerStopped = true;
+            while (testState->SimulatedTrimmerAckPolls > 0)
+            {
+                if (stepsLeft <= 0)
+                {
+                    trimmerStopped = false;
+                    break;
+                }
+
+                stepsLeft--;
+                testState->SimulatedTrimmerAckPolls--;
+            }
+        }
+        else
+#endif
+        {
+            trimmerStopped = m_trimmer.WaitForStopUntil(deadline);
+        }
+
+        if (trimmerStopped)
+        {
+            size_t usable = allocator->CountUsableGranules(regions);
+#if _DEBUG
+            if (useStepBudget && stepsLeft > 0)
+            {
+                stepsLeft--;
+            }
+#endif
+            size_t pageHint = 0;
+            bool outOfMemory = false;
+            auto canStartPause1Commit = [&]()
+            {
+#if _DEBUG
+                if (useStepBudget)
+                {
+                    if (stepsLeft <= 0)
+                    {
+                        return false;
+                    }
+
+                    stepsLeft--;
+                    return true;
+                }
+#endif
+                return SatoriUtil::GetTimeStamp() - deadline < 0;
+            };
+
+            while (usable < regions && canStartPause1Commit())
+            {
+                if (!allocator->TryPrecommitColdGranule(pageHint, outOfMemory))
+                {
+                    break;
+                }
+
+                usable++;
+#if _DEBUG
+                if (testState != nullptr)
+                {
+                    testState->ColdCommitsPause1++;
+                }
+#endif
+            }
+
+            if (usable >= regions)
+            {
+                activateNoGc(1);
+                activated = true;
+            }
+        }
+
+        GCToEEInterface::RestartEE(/* bFinishedGC */ false);
         if (activated)
         {
-            _ASSERTE(heldCount == 0);
-            delete[] heapClaims;
             STRESS_LOG4(LF_GC, LL_INFO10, "Satori: no-GC region started, small %zu, large %zu, %zu warm granules, %d pauses\n",
                 smallAllowance, largeAllowance, regions, pauses);
             m_noGcLock.Leave();
             return start_no_gc_success;
         }
 
-        releaseClaims(heldCount);
+        // While the EE runs: wait cooperatively for trimmer acknowledgement if still pending, take one usable snapshot,
+        // and prepare its deficit once without holding private claims across resumes.
+        m_trimmer.WaitForStop(/* cooperative */ true);
+#if _DEBUG
+        if (testState != nullptr)
+        {
+            testState->SimulatedTrimmerAckPolls = 0;
+        }
+#endif
+        size_t snapshot = allocator->CountUsableGranules(regions);
+        if (snapshot < regions)
+        {
+            allocator->PrepareNoGcGranules(regions - snapshot);
+        }
+
+#if _DEBUG
+        if (testState != nullptr)
+        {
+            testState->UsableAfterOutsidePrep = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
+            if (testState->SignalAfterOutsidePrep != 0)
+            {
+                VolatileStore(&testState->OutsidePrepReached, (int64_t)1);
+                uint32_t waitPasses = 0;
+                while (VolatileLoad(&testState->ResumeToPause2) == 0)
+                {
+                    GCToEEInterface::GcPoll();
+                    YieldProcessor();
+                    if ((++waitPasses & 127) == 0)
+                    {
+                        GCToOSInterface::YieldThread(0);
+                    }
+                }
+            }
+        }
+#endif
+
+        // Second (final) quiet pause for this attempt: recount and commit the exact residual from existing pages with no time cap.
+        GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
+        pauses++;
+        _ASSERTE(m_gcState == GC_STATE_NONE && m_deferredSweepCount == 0);
+        _ASSERTE(!m_trimmer.IsActive());
+        _ASSERTE(m_noGcState == NOGC_ENTERING);
+
+#if _DEBUG
+        int64_t pause2Start = SatoriUtil::GetTimeStamp();
+        if (testState != nullptr)
+        {
+            testState->QuietPrepPauses++;
+            testState->UsableAtPause2Start = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
+        }
+#endif
+
+        size_t usable = allocator->CountUsableGranules(regions);
+        size_t pageHint = 0;
+        bool outOfMemory = false;
+        while (usable < regions)
+        {
+            if (!allocator->TryPrecommitColdGranule(pageHint, outOfMemory))
+            {
+                break;
+            }
+
+#if _DEBUG
+            if (testState != nullptr)
+            {
+                testState->ColdCommitsPause2++;
+                if (testState->Pause2CommitSpinUs > 0)
+                {
+                    int64_t spinTicks = testState->Pause2CommitSpinUs * max((int64_t)1, m_timeStampTicksPerMilli) / 1000;
+                    int64_t spinStart = SatoriUtil::GetTimeStamp();
+                    while (SatoriUtil::GetTimeStamp() - spinStart < spinTicks)
+                    {
+                        YieldProcessor();
+                    }
+                }
+            }
+#endif
+            usable++;
+        }
+
+#if _DEBUG
+        if (testState != nullptr)
+        {
+            testState->Pause2ElapsedUs = (SatoriUtil::GetTimeStamp() - pause2Start) * 1000 / max((int64_t)1, m_timeStampTicksPerMilli);
+        }
+#endif
+
+        if (usable >= regions)
+        {
+            activateNoGc(2);
+            activated = true;
+        }
+
+        GCToEEInterface::RestartEE(/* bFinishedGC */ false);
+        if (activated)
+        {
+            STRESS_LOG4(LF_GC, LL_INFO10, "Satori: no-GC region started, small %zu, large %zu, %zu warm granules, %d pauses\n",
+                smallAllowance, largeAllowance, regions, pauses);
+            m_noGcLock.Leave();
+            return start_no_gc_success;
+        }
+
         m_trimmer.SetOkToRun();
         Interlocked::Exchange(&m_noGcState, NOGC_NONE);
 
         if (disallowFullBlockingGC || collected)
         {
-            delete[] heapClaims;
             m_noGcLock.Leave();
             return start_no_gc_no_memory;
         }
@@ -594,6 +770,12 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         // Same as the stock GC: one full blocking collection to make room. Aggressive also returns free memory to the OS.
         // The state is NONE, so the collection does not need m_noGcLock.
         collected = true;
+#if _DEBUG
+        if (testState != nullptr)
+        {
+            testState->FallbackFullGcs++;
+        }
+#endif
         Collect(2, /* force */ true, /* blocking */ true, /* compact */ true, /* aggressive */ true);
     }
 }

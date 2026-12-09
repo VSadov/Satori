@@ -65,6 +65,7 @@ public:
     // The first granules hold the card table. The rest are covered by regions or are free.
     size_t GranuleCount();
     size_t FirstGranule();
+    size_t InitialWarmGranuleCount();
     size_t GranuleStart(size_t granule);
 
     // Claiming free granules. The thread that claims a granule by clearing its free bit owns it,
@@ -77,11 +78,9 @@ public:
     bool TryClaimGranuleAt(size_t granule, bool warmOnly = false);
     // Counts free granules that are committed in full, up to `limit`.
     size_t CountWarmFreeGranules(size_t limit);
-    // Claims one free granule (warm-only when `warmOnly` is set, cold-only otherwise), backs its card slice and commits
-    // any uncommitted tail without formatting a region, and returns the claimed granule index (or SIZE_MAX if none / `outOfMemory`).
-    size_t TryClaimAndPrecommitGranule(bool warmOnly, bool& outOfMemory);
-    // Publishes a claimed granule whose full range and card slice are committed back to the free bitmap as warm and free.
-    void PublishClaimedWarmGranule(size_t granule);
+    // Claims one cold free granule, backs its card slice, commits any uncommitted tail without formatting a region,
+    // and publishes it back as warm and free. Returns false if no cold free granule exists or on commit failure (`outOfMemory`).
+    bool TryPrecommitColdGranule(bool& outOfMemory);
     // Claims a run of free granules, the lowest (or the highest) one that fits. Returns its first granule or SIZE_MAX.
     // The threads that claim runs must not run this on the same page at the same time, but other threads
     // may claim single granules meanwhile. If one takes a granule from the run, the claim is rolled back and tried again.

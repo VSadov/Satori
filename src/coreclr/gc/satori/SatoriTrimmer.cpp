@@ -39,6 +39,10 @@
 #include "SatoriRegion.h"
 #include "SatoriRegion.inl"
 
+#if _DEBUG
+void SatoriNoteTrimmerActivePass(bool isNoGcActive);
+#endif
+
 void SatoriTrimmer::Initialize(SatoriHeap* heap)
 {
     m_lastGen2Count = 0;
@@ -177,6 +181,9 @@ void SatoriTrimmer::Loop()
         // The pass starts with the permission to run. The wait above can end without asking for it (when the last pass took longer than
         // a round interval), and a GC could be in progress then. In the conservative mode a GC marks only while the trimmer is not active.
         StopAndWait();
+#if _DEBUG
+        SatoriNoteTrimmerActivePass(recycler->IsNoGcRegionActive());
+#endif
         if (lastPassTs - lastGcSeenTs >= roundInterval)
         {
             idleRounds = min(idleRounds + 1, 63);
@@ -238,6 +245,10 @@ void SatoriTrimmer::Loop()
                     {
                         StopAndWait();
                     }
+
+#if _DEBUG
+                    SatoriNoteTrimmerActivePass(recycler->IsNoGcRegionActive());
+#endif
 
                     if (checkForGc())
                     {
@@ -467,7 +478,7 @@ void SatoriTrimmer::SetStopSuggested()
     }
 }
 
-void SatoriTrimmer::WaitForStop()
+void SatoriTrimmer::WaitForStop(bool cooperative)
 {
     _ASSERTE(m_state <= TRIMMER_STATE_STOP_SUGGESTED);
 
@@ -481,6 +492,11 @@ void SatoriTrimmer::WaitForStop()
             Unpause();
         }
 
+        if (cooperative)
+        {
+            GCToEEInterface::GcPoll();
+        }
+
         YieldProcessor();
         if ((++cycles & 127) == 0)
         {
@@ -489,6 +505,34 @@ void SatoriTrimmer::WaitForStop()
     }
 
     _ASSERTE(!IsActive());
+}
+
+bool SatoriTrimmer::WaitForStopUntil(int64_t deadline)
+{
+    _ASSERTE(m_state <= TRIMMER_STATE_STOP_SUGGESTED);
+
+    int cycles = 0;
+    while (VolatileLoad(&m_state) == TRIMMER_STATE_STOP_SUGGESTED)
+    {
+        if (m_paused)
+        {
+            Unpause();
+        }
+
+        if (SatoriUtil::GetTimeStamp() - deadline >= 0)
+        {
+            return false;
+        }
+
+        YieldProcessor();
+        if ((++cycles & 127) == 0)
+        {
+            GCToOSInterface::YieldThread(0);
+        }
+    }
+
+    _ASSERTE(!IsActive());
+    return true;
 }
 
 bool SatoriTrimmer::IsActive()

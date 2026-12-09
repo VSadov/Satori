@@ -485,81 +485,66 @@ size_t SatoriPage::TryClaimColdGranule()
     return SIZE_MAX;
 }
 
-size_t SatoriPage::TryClaimAndPrecommitGranule(bool warmOnly, bool& outOfMemory)
+bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory)
 {
     while (true)
     {
-        size_t granule = warmOnly ? TryClaimGranule(/* warmOnly */ true, /* fromTop */ false) : TryClaimColdGranule();
+        size_t granule = TryClaimColdGranule();
         if (granule == SIZE_MAX)
         {
-            return SIZE_MAX;
+            return false;
         }
 
         _ASSERTE(RegionMap()[granule] == 0);
 
-        if (!warmOnly && IsCommittedInFull(granule, 1))
+        if (IsCommittedInFull(granule, 1))
         {
             // Another thread warmed and freed this granule between reading m_warmBitmap and claiming m_freeBitmap.
             PublishFreeGranules(granule, 1);
             continue;
         }
 
-        if (!IsCommittedInFull(granule, 1))
+        if (!TryCommitCardSlices(granule, 1))
         {
-            if (!TryCommitCardSlices(granule, 1))
-            {
-                PublishFreeGranules(granule, 1);
-                outOfMemory = true;
-                return SIZE_MAX;
-            }
-
-            size_t committedUnits = m_commitWatermarks[granule];
-            _ASSERTE(m_dirtyWatermarks[granule] <= committedUnits && committedUnits < Satori::WATERMARK_UNITS_PER_GRANULE);
-
-            size_t granuleStart = GranuleStart(granule);
-#if _DEBUG
-            size_t* p = (size_t*)(granuleStart + ((size_t)m_dirtyWatermarks[granule] << Satori::WATERMARK_UNIT_BITS));
-            size_t* end = (size_t*)(granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS));
-            for (; p < end; p++)
-            {
-                _ASSERTE(*p == 0);
-            }
-#endif
-
-            size_t committedEnd = granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS);
-            size_t toCommit = Satori::REGION_SIZE_GRANULARITY - (committedUnits << Satori::WATERMARK_UNIT_BITS);
-            if (!GCToOSInterface::VirtualCommit((void*)committedEnd, toCommit))
-            {
-                // Any card slice committed above is already accounted for in IncBytesCommitted and m_commitWatermarks[granule].
-                PublishFreeGranules(granule, 1);
-                outOfMemory = true;
-                return SIZE_MAX;
-            }
-
-            m_heap->IncBytesCommitted(toCommit);
-#if _DEBUG
-            m_freeStamps[granule] = Interlocked::Increment(&s_freeClock);
-#endif
-            // Keep m_dirtyWatermarks[granule] as-is: the newly committed tail is zeroed by the OS.
-            m_commitWatermarks[granule] = Satori::WATERMARK_UNITS_PER_GRANULE;
-            Interlocked::OrUnordered(&m_warmBitmap[granule / 64], (size_t)1 << (granule % 64));
-        }
-        else
-        {
-            _ASSERTE((m_warmBitmap[granule / 64] >> (granule % 64)) & 1);
+            PublishFreeGranules(granule, 1);
+            outOfMemory = true;
+            return false;
         }
 
+        size_t committedUnits = m_commitWatermarks[granule];
+        _ASSERTE(m_dirtyWatermarks[granule] <= committedUnits && committedUnits < Satori::WATERMARK_UNITS_PER_GRANULE);
+
+        size_t granuleStart = GranuleStart(granule);
+#if _DEBUG
+        size_t* p = (size_t*)(granuleStart + ((size_t)m_dirtyWatermarks[granule] << Satori::WATERMARK_UNIT_BITS));
+        size_t* end = (size_t*)(granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS));
+        for (; p < end; p++)
+        {
+            _ASSERTE(*p == 0);
+        }
+#endif
+
+        size_t committedEnd = granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS);
+        size_t toCommit = Satori::REGION_SIZE_GRANULARITY - (committedUnits << Satori::WATERMARK_UNIT_BITS);
+        if (!GCToOSInterface::VirtualCommit((void*)committedEnd, toCommit))
+        {
+            // Any card slice committed above is already accounted for in IncBytesCommitted and m_commitWatermarks[granule].
+            PublishFreeGranules(granule, 1);
+            outOfMemory = true;
+            return false;
+        }
+
+        m_heap->IncBytesCommitted(toCommit);
+#if _DEBUG
+        m_freeStamps[granule] = Interlocked::Increment(&s_freeClock);
+#endif
+        // Keep m_dirtyWatermarks[granule] as-is: the newly committed tail is zeroed by the OS.
+        m_commitWatermarks[granule] = Satori::WATERMARK_UNITS_PER_GRANULE;
+        Interlocked::OrUnordered(&m_warmBitmap[granule / 64], (size_t)1 << (granule % 64));
         ForgetSeenFree(granule, 1);
-        return granule;
+        PublishFreeGranules(granule, 1);
+        return true;
     }
-}
-
-void SatoriPage::PublishClaimedWarmGranule(size_t granule)
-{
-    _ASSERTE(RegionMap()[granule] == 0);
-    _ASSERTE(m_commitWatermarks[granule] == Satori::WATERMARK_UNITS_PER_GRANULE);
-    _ASSERTE((m_warmBitmap[granule / 64] >> (granule % 64)) & 1);
-    PublishFreeGranules(granule, 1);
 }
 
 // The free bits of a word, and when asked, only the free granules that are committed in full.

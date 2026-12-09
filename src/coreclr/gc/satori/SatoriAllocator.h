@@ -71,20 +71,12 @@ public:
     void DrainRegionCache();
     // A snapshot. The count is ahead of the queue, (see TryCacheRegion) so a region on its way into the cache counts.
     bool HasCachedRegions() { return m_regionCacheCount != 0; }
-    size_t CachedRegionCount() { return VolatileLoad(&m_regionCacheCount); }
 
     // For a no-GC region: counts distinct ordinary granules that are already committed in full (the regions in the cache first,
-    // then free-and-warm granules, up to `target`), and claims/precommits any shortfall without formatting regions.
-    struct NoGcClaimedGranule
-    {
-        SatoriPage* Page;
-        size_t Granule;
-    };
-
-    size_t CountWarmFreeGranules(size_t target);
+    // then free-and-warm granules, up to `target`), and precommits cold granules without formatting regions.
     size_t CountUsableGranules(size_t target);
-    bool TryPrecommitColdGranule(size_t& pageHint);
-    bool TryPrepareNoGcGranules(size_t target, bool claimWarm, bool countCache, NoGcClaimedGranule* claimed, size_t& heldCount);
+    bool TryPrecommitColdGranule(size_t& pageHint, bool& outOfMemory);
+    void PrepareNoGcGranules(size_t deficit);
 
     size_t GetTotalAllocatedBytes();
     size_t GetTotalAllocatedBytesPrecise();

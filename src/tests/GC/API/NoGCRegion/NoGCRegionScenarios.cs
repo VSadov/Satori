@@ -42,10 +42,17 @@ public class NoGCRegionScenarios
             return 100;
         }
 
+        if (Environment.GetEnvironmentVariable("NoGCRegionScenarios_AcceptanceChild") == "1")
+        {
+            RunAcceptanceChecksChild();
+            return 100;
+        }
+
         var scenarios = new List<(string Name, Action Run)>
         {
             (nameof(NoCollectionsWithinAllowance), NoCollectionsWithinAllowance),
             (nameof(PrecommittedHeadroomWarmLoopAndAcquisition), PrecommittedHeadroomWarmLoopAndAcquisition),
+            (nameof(TwoPauseEntryAcceptanceChecks), TwoPauseEntryAcceptanceChecks),
             (nameof(HugeObjectWithinAllowance), HugeObjectWithinAllowance),
             (nameof(SmallAllowanceExceeded), SmallAllowanceExceeded),
             (nameof(LargeAllowanceExceeded), LargeAllowanceExceeded),
@@ -1198,12 +1205,10 @@ public class NoGCRegionScenarios
         GC.KeepAlive(kept);
     }
 
-    // Start racing concurrent small/large allocation and an active background trimmer publishes NoGCRegion before resuming
-    // from the final pause and keeps the trimmer stop request in force through the active region (at most one in-flight
-    // 32-granule trim run may finish after activation when warm surplus already covered it).
+    // Start racing concurrent small/large allocation and an active background trimmer acknowledges the trimmer stop before
+    // publishing NoGCRegion and keeps the stop in force through the active region.
     private static void StartRacesAllocationAndTrimmer()
     {
-        const long MaxInFlightTrimBytes = 64L * MB + 128 * 1024;
         if (s_satori && !s_quick)
         {
             // Precommit ~256 MB of free granules, let the 5s commit hold expire, then run two quick Gen1 GCs so the first
@@ -1296,8 +1301,8 @@ public class NoGCRegionScenarios
                 AssertSameCounts(before, after, $"{nameof(StartRacesAllocationAndTrimmer)} iteration {i}");
                 if (s_satori)
                 {
-                    Assert.True(committedAtActivation - committedBeforeEnd <= MaxInFlightTrimBytes,
-                        $"trimmer decommitted more than one in-flight run during active region: {committedAtActivation} -> {committedBeforeEnd}");
+                    Assert.True(committedBeforeEnd >= committedAtActivation,
+                        $"trimmer decommitted memory during active region: {committedAtActivation} -> {committedBeforeEnd}");
                 }
             }
         }
@@ -1479,6 +1484,326 @@ public class NoGCRegionScenarios
             Volatile.Write(ref s_reclaimableGarbage, null);
             CloseHandle(job);
         }
+    }
+
+    private static object s_consumedDuringEntry;
+
+    private static class TestStateSlot
+    {
+        public const int Pause1StepBudget = 0;
+        public const int SimulatedTrimmerAckPolls = 1;
+        public const int Pause2CommitSpinUs = 2;
+        public const int FailColdCommits = 3;
+        public const int FailPageAdds = 4;
+        public const int SignalAfterOutsidePrep = 5;
+        public const int OutsidePrepReached = 6;
+        public const int ResumeToPause2 = 7;
+
+        public const int QuietPrepPauses = 8;
+        public const int ActivatedInPause = 9;
+        public const int ColdCommitsPause1 = 10;
+        public const int ColdCommitsOutsidePause = 11;
+        public const int ColdCommitsPause2 = 12;
+        public const int PageAddsSucceeded = 13;
+        public const int PageAddsFailed = 14;
+        public const int FallbackFullGcs = 15;
+        public const int TargetGranules = 16;
+        public const int CachedAtFirstCount = 17;
+        public const int UsableAfterOutsidePrep = 18;
+        public const int UsableAtPause2Start = 19;
+        public const int UsableAtActivation = 20;
+        public const int Pause2ElapsedUs = 21;
+        public const int TrimmerWorkDuringActive = 22;
+        public const int Length = 23;
+    }
+
+    private static void ResetTestStateInputs(long[] state)
+    {
+        for (int i = 0; i <= TestStateSlot.ResumeToPause2; i++)
+        {
+            Volatile.Write(ref state[i], 0);
+        }
+    }
+
+    private static void PrepareCachedRegionsOnly()
+    {
+        CollectCold();
+        StageReclaimableLargeArraysOnThread(60, 100 * 1024);
+        Volatile.Write(ref s_reclaimableGarbage, null);
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+    }
+
+    private static void CollectCold()
+    {
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+    }
+
+    private static void TwoPauseEntryAcceptanceChecks()
+    {
+        if (!s_satori || !OutOfProcessTest.OutOfProcessTestsSupported)
+        {
+            return;
+        }
+
+        string processPath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(processPath))
+        {
+            return;
+        }
+
+        var psi = new ProcessStartInfo(processPath)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+
+        string entryArg = Environment.GetCommandLineArgs()[0];
+        if (!Utilities.IsNativeAot && entryArg.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.ArgumentList.Add(entryArg);
+        }
+
+        psi.Environment["NoGCRegionScenarios_AcceptanceChild"] = "1";
+        psi.Environment["DOTNET_SatoriNoGcTest"] = "1";
+        psi.Environment["DOTNET_gcTrim"] = "1";
+        psi.Environment["DOTNET_gcGen0"] = "1";
+
+        ProcessTextOutput output = Process.RunAndCaptureText(psi, TimeSpan.FromMinutes(2));
+        Assert.True(output.ExitStatus.ExitCode == 100,
+            $"Two-pause acceptance child exited with {output.ExitStatus.ExitCode}.\nstdout:\n{output.StandardOutput}\nstderr:\n{output.StandardError}");
+    }
+
+    private static void RunAcceptanceChecksChild()
+    {
+        if (IntPtr.Size < 8)
+        {
+            return;
+        }
+
+        long[] state = GC.AllocateArray<long>(TestStateSlot.Length, pinned: true);
+        IntPtr statePtr = Marshal.UnsafeAddrOfPinnedArrayElement(state, 0);
+
+        // Register the pinned test-state buffer (returns false on both Checked and Release builds; Checked sets TargetGranules = -1).
+        Assert.False(GC.TryStartNoGCRegion(1L << 61, (long)statePtr, disallowFullBlockingGC: true));
+        if (state[TestStateSlot.TargetGranules] != -1)
+        {
+            GC.KeepAlive(state);
+            return;
+        }
+
+        // Warm up 16 MB total / 8 MB LOH so Check #1 starts warm.
+        ResetTestStateInputs(state);
+        state[TestStateSlot.Pause1StepBudget] = 32;
+        Assert.True(GC.TryStartNoGCRegion(16L * MB, 8L * MB));
+        GC.EndNoGCRegion();
+
+        // 1. Acknowledged warm entry: 1 preparation pause and 0 cold commits.
+        ResetTestStateInputs(state);
+        state[TestStateSlot.Pause1StepBudget] = 10;
+        Assert.True(GC.TryStartNoGCRegion(16L * MB, 8L * MB));
+        GC.EndNoGCRegion();
+        Assert.Equal(1, state[TestStateSlot.QuietPrepPauses]);
+        Assert.Equal(1, state[TestStateSlot.ActivatedInPause]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsPause1]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsOutsidePause]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsPause2]);
+        Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+        Assert.Equal(0, state[TestStateSlot.TrimmerWorkDuringActive]);
+
+        // 2a. Delayed acknowledgement within Pause 1 budget, cache already meets target, no allocation:
+        //     1 pause, 0 extra cold commits, no trimmer work overlapping ACTIVE.
+        PrepareCachedRegionsOnly();
+        ResetTestStateInputs(state);
+        state[TestStateSlot.Pause1StepBudget] = 6;
+        state[TestStateSlot.SimulatedTrimmerAckPolls] = 3;
+        Assert.True(GC.TryStartNoGCRegion(2L * MB, 1L * MB));
+        Thread.Sleep(2);
+        GC.EndNoGCRegion();
+        Assert.True(state[TestStateSlot.CachedAtFirstCount] >= state[TestStateSlot.TargetGranules],
+            $"expected cached regions ({state[TestStateSlot.CachedAtFirstCount]}) >= target ({state[TestStateSlot.TargetGranules]})");
+        Assert.Equal(1, state[TestStateSlot.QuietPrepPauses]);
+        Assert.Equal(1, state[TestStateSlot.ActivatedInPause]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsPause1]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsOutsidePause]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsPause2]);
+        Assert.Equal(0, state[TestStateSlot.TrimmerWorkDuringActive]);
+
+        // 2b. Delayed acknowledgement past Pause 1 budget, cache already meets target, no allocation:
+        //     2 pauses, 0 extra cold commits, no trimmer work overlapping ACTIVE.
+        PrepareCachedRegionsOnly();
+        ResetTestStateInputs(state);
+        state[TestStateSlot.Pause1StepBudget] = 2;
+        state[TestStateSlot.SimulatedTrimmerAckPolls] = 5;
+        Assert.True(GC.TryStartNoGCRegion(2L * MB, 1L * MB));
+        Thread.Sleep(2);
+        GC.EndNoGCRegion();
+        Assert.True(state[TestStateSlot.CachedAtFirstCount] >= state[TestStateSlot.TargetGranules],
+            $"expected cached regions ({state[TestStateSlot.CachedAtFirstCount]}) >= target ({state[TestStateSlot.TargetGranules]})");
+        Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+        Assert.Equal(2, state[TestStateSlot.ActivatedInPause]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsPause1]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsOutsidePause]);
+        Assert.Equal(0, state[TestStateSlot.ColdCommitsPause2]);
+        Assert.Equal(0, state[TestStateSlot.TrimmerWorkDuringActive]);
+
+        if (GC.GetGCMemoryInfo().TotalCommittedBytes == 0)
+        {
+            // Coarse commit granularity (e.g. THP where granules cannot decommit): cold-deficit checks below require sparse granules.
+            GC.KeepAlive(state);
+            return;
+        }
+
+        // 3. Small deficit: met and activated in the first pause.
+        CollectCold();
+        ResetTestStateInputs(state);
+        state[TestStateSlot.Pause1StepBudget] = 6;
+        Assert.True(GC.TryStartNoGCRegion(2L * MB, 1L * MB));
+        GC.EndNoGCRegion();
+        long totalCheck3ColdCommits =
+            state[TestStateSlot.ColdCommitsPause1] +
+            state[TestStateSlot.ColdCommitsOutsidePause] +
+            state[TestStateSlot.ColdCommitsPause2];
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(totalCheck3ColdCommits > 0, "CollectCold should leave granules cold on Windows");
+        }
+
+        if (totalCheck3ColdCommits > 0)
+        {
+            Assert.Equal(1, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(1, state[TestStateSlot.ActivatedInPause]);
+            Assert.Equal(state[TestStateSlot.TargetGranules], state[TestStateSlot.ColdCommitsPause1]);
+            Assert.Equal(0, state[TestStateSlot.ColdCommitsOutsidePause]);
+            Assert.Equal(0, state[TestStateSlot.ColdCommitsPause2]);
+            Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+
+            // 4. Larger deficit: partial Pause 1 commit within soft budget, remainder prepared once while EE runs, activated in Pause 2.
+            CollectCold();
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1StepBudget] = 3; // 1 count + 2 cold commits in Pause 1, remaining 8 outside pause
+            Assert.True(GC.TryStartNoGCRegion(16L * MB, 8L * MB));
+            GC.EndNoGCRegion();
+            Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(2, state[TestStateSlot.ActivatedInPause]);
+            Assert.Equal(2, state[TestStateSlot.ColdCommitsPause1]);
+            Assert.True(state[TestStateSlot.ColdCommitsOutsidePause] >= state[TestStateSlot.TargetGranules] - 2);
+            long check4Residual = Math.Max(0, state[TestStateSlot.TargetGranules] - state[TestStateSlot.UsableAtPause2Start]);
+            Assert.Equal(check4Residual, state[TestStateSlot.ColdCommitsPause2]);
+            Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+
+            // 5. Controlled consumption before the final recount: helper consumes 3 prepared granules between outside prep and Pause 2;
+            //    Pause 2 commits the exact residual even when exceeding 1 ms, with no third preparation pause.
+            CollectCold();
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1StepBudget] = 2; // 1 count + 1 cold commit in Pause 1
+            state[TestStateSlot.SignalAfterOutsidePrep] = 1;
+            state[TestStateSlot.Pause2CommitSpinUs] = 600; // 3 * 600 us > 1000 us (1 ms)
+
+            var consumer = new Thread(() =>
+            {
+                while (Volatile.Read(ref state[TestStateSlot.OutsidePrepReached]) == 0)
+                {
+                    Thread.Yield();
+                }
+
+                // Each 1.5 MB LOH array requires its own 2 MB region, deterministically consuming 3 warm granules.
+                var consumed = new byte[3][];
+                for (int i = 0; i < consumed.Length; i++)
+                {
+                    consumed[i] = new byte[1500 * 1024];
+                }
+
+                Volatile.Write(ref s_consumedDuringEntry, consumed);
+                Volatile.Write(ref state[TestStateSlot.ResumeToPause2], 1);
+            });
+            consumer.Start();
+            try
+            {
+                Assert.True(GC.TryStartNoGCRegion(16L * MB, 8L * MB));
+                GC.EndNoGCRegion();
+            }
+            finally
+            {
+                Volatile.Write(ref state[TestStateSlot.ResumeToPause2], 1);
+                consumer.Join();
+                Volatile.Write(ref s_consumedDuringEntry, null);
+            }
+
+            long expectedResidual = state[TestStateSlot.TargetGranules] - state[TestStateSlot.UsableAtPause2Start];
+            Assert.True(expectedResidual >= 3, $"expected >= 3 consumed granules before Pause 2, got residual {expectedResidual}");
+            Assert.Equal(expectedResidual, state[TestStateSlot.ColdCommitsPause2]);
+            Assert.True(state[TestStateSlot.Pause2ElapsedUs] >= 1200,
+                $"expected Pause 2 to succeed past 1 ms without a third pause, elapsed {state[TestStateSlot.Pause2ElapsedUs]} us");
+            Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(2, state[TestStateSlot.ActivatedInPause]);
+            Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+
+            // 6a & 6b. No progress possible (cold commit failure with partial warm headroom < target):
+            //          respects disallowFullBlockingGC, runs at most 1 fallback full GC otherwise, and never activates short of target.
+            CollectCold();
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1StepBudget] = 10;
+            Assert.True(GC.TryStartNoGCRegion(2L * MB, 1L * MB));
+            GC.EndNoGCRegion();
+
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1StepBudget] = 10;
+            state[TestStateSlot.FailColdCommits] = 1_000_000;
+            Assert.False(GC.TryStartNoGCRegion(16L * MB, 8L * MB, disallowFullBlockingGC: true));
+            Assert.Equal(0, state[TestStateSlot.ActivatedInPause]);
+            Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(0, state[TestStateSlot.FallbackFullGcs]);
+            Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1StepBudget] = 10;
+            state[TestStateSlot.FailColdCommits] = 1_000_000;
+            Assert.False(GC.TryStartNoGCRegion(16L * MB, 8L * MB, disallowFullBlockingGC: false));
+            Assert.Equal(0, state[TestStateSlot.ActivatedInPause]);
+            Assert.Equal(4, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(1, state[TestStateSlot.FallbackFullGcs]);
+            Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+
+            // 6c & 4b. Page-add failure vs recovery on a request exceeding the single initial 1 GB page,
+            //          plus Pause 1 budget expiration right after the initial map scan (Pause1StepBudget = 1 -> 0 Pause 1 commits).
+            if (GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >= 2560L * MB)
+            {
+                ResetTestStateInputs(state);
+                state[TestStateSlot.Pause1StepBudget] = 1;
+                state[TestStateSlot.FailPageAdds] = 1_000_000;
+                Assert.False(GC.TryStartNoGCRegion(560L * MB, disallowFullBlockingGC: true));
+                Assert.Equal(0, state[TestStateSlot.ActivatedInPause]);
+                Assert.Equal(0, state[TestStateSlot.ColdCommitsPause1]);
+                Assert.True(state[TestStateSlot.PageAddsFailed] >= 1);
+                Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+                Assert.Equal(0, state[TestStateSlot.FallbackFullGcs]);
+
+                ResetTestStateInputs(state);
+                state[TestStateSlot.Pause1StepBudget] = 1;
+                state[TestStateSlot.FailPageAdds] = 1_000_000;
+                Assert.False(GC.TryStartNoGCRegion(560L * MB, disallowFullBlockingGC: false));
+                Assert.Equal(0, state[TestStateSlot.ActivatedInPause]);
+                Assert.True(state[TestStateSlot.PageAddsFailed] >= 1);
+                Assert.Equal(4, state[TestStateSlot.QuietPrepPauses]);
+                Assert.Equal(1, state[TestStateSlot.FallbackFullGcs]);
+
+                ResetTestStateInputs(state);
+                state[TestStateSlot.Pause1StepBudget] = 1;
+                Assert.True(GC.TryStartNoGCRegion(560L * MB));
+                GC.EndNoGCRegion();
+                Assert.Equal(0, state[TestStateSlot.ColdCommitsPause1]);
+                Assert.True(state[TestStateSlot.PageAddsSucceeded] >= 1);
+                Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+                Assert.Equal(2, state[TestStateSlot.ActivatedInPause]);
+                Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+            }
+        }
+
+        Assert.Equal(0, state[TestStateSlot.TrimmerWorkDuringActive]);
+        GC.KeepAlive(state);
     }
 
     private static void SetJobProcessCommitLimit(IntPtr job, nuint processMemoryLimit)
