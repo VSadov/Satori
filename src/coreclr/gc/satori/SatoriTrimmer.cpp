@@ -458,7 +458,10 @@ void SatoriTrimmer::SetStopSuggested()
             break;
         default:
             _ASSERTE(m_state <= TRIMMER_STATE_STOP_SUGGESTED);
-            Unpause();
+            if (m_paused)
+            {
+                Unpause();
+            }
             return;
         }
     }

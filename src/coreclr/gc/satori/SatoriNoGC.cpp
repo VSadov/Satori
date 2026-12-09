@@ -58,9 +58,11 @@
 //    allocated than requested, however many threads hold unused refills. (see TakeNoGcSmallSlack)
 //
 // Deliberate differences from the stock GC:
-//  - On a warm heap the start takes no GC and a single short confirmation pause. When cold headroom must be committed, the commit runs
-//    outside the pause before a final confirmation pause verifies headroom and publishes ACTIVE. Collection counts change only if preparation
-//    had to fall back to the single full blocking GC retry. It also does not suspend the runtime to deliver a callback.
+//  - On a warm heap, or on a small cold shortfall that fits within a 1 ms in-pause commit budget on existing pages, the start takes no GC
+//    and a single short confirmation pause; it also need not block that pause on trimmer acknowledgement when warm free surplus already covers
+//    one in-flight trim run (TRIM_RUN_GRANULES). Larger shortfalls or heap growth resume the runtime to prepare outside the pause before
+//    rechecking in a confirmation pause. Collection counts change only if preparation had to fall back to the single full blocking GC retry.
+//    It also does not suspend the runtime to deliver a callback.
 //  - The first global GC after a region is a full GC, whatever was requested. In exchange the barrier marks no cards during the region.
 //    The stock GC instead treats the start as a full blocking GC. Satori defers the full GC until after the region, and runs it
 //    concurrently whenever it would run any other full GC concurrently.
@@ -91,11 +93,32 @@ void SatoriRecycler::InitializeNoGc()
     m_finalizerWork = nullptr;
 }
 
+// Counts whole free-and-warm granules across the pages (popcount over m_freeBitmap & m_warmBitmap, no locks or header reads), up to `target`.
+size_t SatoriAllocator::CountWarmFreeGranules(size_t target)
+{
+    if (target == 0)
+    {
+        return 0;
+    }
+
+    size_t count = 0;
+    m_heap->ForEachPageFrom(0,
+        [&](SatoriPage* page)
+        {
+            count += page->CountWarmFreeGranules(target - count);
+            return count >= target;
+        }
+    );
+
+    return min(count, target);
+}
+
 // Counts distinct ordinary granules that are already committed in full, up to `target`:
 //  1. The regions in the cache, by the count of the cache. Only regions that are committed in full are cached. (see TryCacheRegion)
-//  2. Only if still below `target`, whole free-and-warm granules across the pages (popcount over m_freeBitmap & m_warmBitmap, no locks or header reads).
-// A cached region has its free bit clear, so the two sets are disjoint.
-// The count of the cache is ahead of the queue while a region is being cached, and exact in a quiet pause.
+//  2. Only if still below `target`, whole free-and-warm granules across the pages.
+// A cached region has its free bit clear, so the two sets are disjoint once the trimmer is stopped.
+// While trimmer acknowledgement is still pending, an idle pass may drain cached regions into free warm granules,
+// so callers must use CountWarmFreeGranules instead to avoid counting one granule twice.
 size_t SatoriAllocator::CountUsableGranules(size_t target)
 {
     if (target == 0)
@@ -106,22 +129,42 @@ size_t SatoriAllocator::CountUsableGranules(size_t target)
     size_t count = m_regionCacheCount;
     if (count < target)
     {
-        m_heap->ForEachPageFrom(0,
-            [&](SatoriPage* page)
-            {
-                count += page->CountWarmFreeGranules(target - count);
-                return count >= target;
-            }
-        );
+        count += CountWarmFreeGranules(target - count);
     }
 
     return min(count, target);
 }
 
+// Commits one cold granule from an existing page and publishes it warm and free, without formatting a region,
+// waiting on m_pageAddLock, or growing the heap.
+bool SatoriAllocator::TryPrecommitColdGranule(size_t& pageHint)
+{
+    bool committed = false;
+    bool outOfMemory = false;
+    m_heap->ForEachPageFrom(pageHint,
+        [&](SatoriPage* page)
+        {
+            size_t granule = page->TryClaimAndPrecommitGranule(/* warmOnly */ false, outOfMemory);
+            if (granule != SIZE_MAX)
+            {
+                page->PublishClaimedWarmGranule(granule);
+                pageHint = ((size_t)page >> Satori::PAGE_BITS) - 1;
+                committed = true;
+                return true;
+            }
+
+            return outOfMemory;
+        }
+    );
+
+    return committed;
+}
+
 // Prepares claimed warm granules for any shortfall below `target` without formatting SatoriRegion instances.
-// Called only after a quiet pause has confirmed that no GC or trimmer pass can run while m_noGcState == NOGC_ENTERING,
-// so holding claimed unformatted granules cannot race VerifyGranules, and concurrent mutators cannot consume the
-// newly committed shortfall before the final pause publishes it warm/free and activates the region.
+// Called outside the pause only after a quiet pause has closed GC admission, drained admitted collections, and put
+// the trimmer's stop request in force while m_noGcState == NOGC_ENTERING, so holding claimed unformatted granules
+// cannot race VerifyGranules or be decommitted, and concurrent mutators cannot consume the newly committed shortfall
+// before the confirmation pause publishes it warm/free and activates the region.
 bool SatoriAllocator::TryPrepareNoGcGranules(size_t target, bool claimWarm, bool countCache, NoGcClaimedGranule* claimed, size_t& heldCount)
 {
     for (int batch = 0; batch < 4; batch++)
@@ -379,6 +422,7 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
             // started (the CAS in TryStartGC) or its thread-local collection has finished. Like other suspensions that are not GCs,
             // suspend "for GC prep". (see SatoriGC::GetTotalAllocatedBytesPrecise)
             GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
+            int64_t pauseStart = SatoriUtil::GetTimeStamp();
             pauses++;
 
             if (m_gcState != GC_STATE_NONE || m_deferredSweepCount != 0)
@@ -391,16 +435,91 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
                 continue;
             }
 
-            // Re-stop the trimmer if a racing GC re-enabled it before finishing, and wait for any in-flight decommit to complete.
+            // Re-stop the trimmer if a racing GC re-enabled it before finishing. With admission closed and no GC running,
+            // nothing can re-enable the trimmer across any remaining resumes, so at most one in-flight run (TRIM_RUN_GRANULES) can finish.
             m_trimmer.SetStopSuggested();
-            m_trimmer.WaitForStop();
 
-            size_t neededFromHeap = regions - heldCount;
-            size_t usable = neededFromHeap != 0 ? allocator->CountUsableGranules(neededFromHeap) : 0;
-            if (usable + heldCount >= regions)
+            int64_t commitDeadline = pauseStart + m_timeStampTicksPerMilli;
+            size_t needed = regions > heldCount ? regions - heldCount : 0;
+            size_t pendingWarmTarget = needed <= SIZE_MAX - Satori::TRIM_RUN_GRANULES ?
+                needed + Satori::TRIM_RUN_GRANULES : SIZE_MAX;
+            size_t pageHint = 0;
+            bool haveStoppedCount = false;
+            size_t stoppedUsable = 0;
+            size_t pendingUsableUpperBound = 0;
+
+            auto hasEnoughHeadroom = [&]()
+            {
+                if (needed == 0)
+                {
+                    return true;
+                }
+
+                if (!m_trimmer.IsActive())
+                {
+                    if (!haveStoppedCount)
+                    {
+                        stoppedUsable = allocator->CountUsableGranules(needed);
+                        haveStoppedCount = true;
+                    }
+
+                    return stoppedUsable >= needed;
+                }
+
+                // Read the cache count (acquire) before free bitmaps: DrainRegionCache decrements the count before freeing,
+                // so cacheBefore + warmFree may double-count (unsafe to activate on) but never undercounts (safe to rule out a real shortfall).
+                // Held claims have their seen-free bits cleared and cannot be taken by an in-flight trim run.
+                size_t cacheBefore = allocator->CachedRegionCount();
+                size_t warmFree = allocator->CountWarmFreeGranules(pendingWarmTarget);
+                pendingUsableUpperBound = warmFree <= SIZE_MAX - cacheBefore ? warmFree + cacheBefore : SIZE_MAX;
+                return warmFree >= pendingWarmTarget;
+            };
+
+            bool ready = hasEnoughHeadroom();
+            while (!ready && SatoriUtil::GetTimeStamp() - commitDeadline < 0)
+            {
+                if (!haveStoppedCount)
+                {
+                    if (!m_trimmer.IsActive())
+                    {
+                        ready = hasEnoughHeadroom();
+                        continue;
+                    }
+
+                    m_trimmer.SetStopSuggested();
+                    // Failure of the pending-stop surplus check is not proof of a real shortfall: only commit cold granules
+                    // while stop is pending when even the upper bound (including cached regions) is below `needed`.
+                    if (pendingUsableUpperBound >= needed)
+                    {
+                        YieldProcessor();
+                        if (pendingUsableUpperBound >= pendingWarmTarget || !m_trimmer.IsActive())
+                        {
+                            ready = hasEnoughHeadroom();
+                        }
+
+                        continue;
+                    }
+                }
+
+                if (!allocator->TryPrecommitColdGranule(pageHint))
+                {
+                    break;
+                }
+
+                if (haveStoppedCount)
+                {
+                    stoppedUsable++;
+                }
+
+                ready = hasEnoughHeadroom();
+            }
+
+            if (ready)
             {
                 releaseClaims(heldCount);
-                _ASSERTE(allocator->CountUsableGranules(regions) >= regions);
+                _ASSERTE(!m_trimmer.IsActive() ?
+                    allocator->CountUsableGranules(regions) >= regions :
+                    allocator->CountWarmFreeGranules(regions) >= regions);
 
                 SkipCardsUntilFullGc();
 #if _DEBUG
