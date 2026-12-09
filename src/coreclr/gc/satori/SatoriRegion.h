@@ -179,6 +179,7 @@ public:
     size_t Size();
     // The end of the committed prefix of the region.
     size_t CommittedEnd();
+    bool IsFullyCommitted();
     // Everything from here to the end of the committed prefix is known to be zero.
     size_t UsedEnd();
     bool IsLarge();

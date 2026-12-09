@@ -610,12 +610,13 @@ size_t SatoriRecycler::RegionCount()
 SatoriRegion* SatoriRecycler::TryGetReusable(size_t minFree)
 {
     const size_t MAX_SCAN = 2;
-    SatoriRegion* reusable = m_reusableRegions->TryPopFitting(minFree, MAX_SCAN);
+    bool requireFullyCommitted = IsNoGcRegionActive();
+    SatoriRegion* reusable = m_reusableRegions->TryPopFitting(minFree, MAX_SCAN, requireFullyCommitted);
     if (reusable == nullptr)
     {
         // concurrent filtering parks already filtered regions here until prep.
         // they are usable as-is, no reason to make the app wait for prep to hand them back.
-        reusable = m_reusableRegionsAlternate->TryPopFitting(minFree, MAX_SCAN);
+        reusable = m_reusableRegionsAlternate->TryPopFitting(minFree, MAX_SCAN, requireFullyCommitted);
     }
 
     _ASSERTE(reusable == nullptr || reusable->Occupancy() < Satori::REGION_SIZE_GRANULARITY);
@@ -630,10 +631,11 @@ SatoriRegion* SatoriRecycler::TryGetReusable(size_t minFree)
 // pile up, and that grows the heap when compacting GCs are rare (e.g. in low latency mode).
 SatoriRegion* SatoriRecycler::TryGetReusableForLarge(size_t minFree)
 {
-    SatoriRegion* reusable = m_reusableRegions->TryDequeueIfHasFreeSpaceInTopBucket();
+    bool requireFullyCommitted = IsNoGcRegionActive();
+    SatoriRegion* reusable = m_reusableRegions->TryDequeueIfHasFreeSpaceInTopBucket(requireFullyCommitted);
     if (reusable == nullptr)
     {
-        reusable = m_reusableRegionsAlternate->TryDequeueIfHasFreeSpaceInTopBucket();
+        reusable = m_reusableRegionsAlternate->TryDequeueIfHasFreeSpaceInTopBucket(requireFullyCommitted);
     }
 
     if (reusable == nullptr)
@@ -868,8 +870,8 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
     // A no-GC region closes admission here, before the CAS below, so m_gcState stays GC_STATE_NONE while a region blocks collections.
     // That holds because every GC starts on a thread in the cooperative mode, and nothing between this check and the CAS may poll
     // for suspension or switch to the preemptive mode: the confirmation pause of StartNoGcRegion then sees every GC that passed
-    // the check before the region closed admission. (see WaitForCollectionsToDrain)
-    // An acquire: pairs with the final Exchange in TearDownNoGcRegion, so this GC sees the regions that the teardown freed.
+    // the check before the region closed admission. (see StartNoGcRegion)
+    // An acquire: pairs with the final Exchange in TearDownNoGcRegion.
     if (m_gcState != GC_STATE_NONE || BlocksCollections(VolatileLoad(&m_noGcState)))
     {
         return;

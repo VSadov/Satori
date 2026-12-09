@@ -188,7 +188,7 @@ void SatoriFinalizationQueue::ResetOverflow(int generation)
 }
 
 #if _DEBUG
-// Called while the runtime is suspended and no GC runs (see SatoriRecycler::WaitForCollectionsToDrain).
+// Called while the runtime is suspended and no GC runs (see SatoriRecycler::StartNoGcRegion).
 void SatoriFinalizationQueue::EnsureDefaultSize()
 {
     size_t currentSize = m_sizeMask + 1;

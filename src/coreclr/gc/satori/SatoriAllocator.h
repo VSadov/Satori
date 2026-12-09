@@ -70,13 +70,16 @@ public:
     // Only where no thread scans a stack: in the trimmer, or in a trim on request after the GC has marked.
     void DrainRegionCache();
 
-    // For a no-GC region: stages `count` regions, committed in full, privately, then publishes them to the region cache
-    // once the region is active, or frees them on failure. (see SatoriRecycler::StartNoGcRegion)
-    bool TryStageCommittedRegions(size_t count, SatoriRegionQueue* staging);
-    void PublishStagedRegions(SatoriRegionQueue* staging);
-    void FreeStagedRegions(SatoriRegionQueue* staging);
-    // Frees what the cache holds over its cap into the free granules. Only while no GC can run. (see FreeToBitmap)
-    void TrimRegionCacheToCap();
+    // For a no-GC region: counts distinct ordinary granules that are already committed in full (the regions in the cache first,
+    // then free-and-warm granules, up to `target`), and claims/precommits any shortfall without formatting regions.
+    struct NoGcClaimedGranule
+    {
+        SatoriPage* Page;
+        size_t Granule;
+    };
+
+    size_t CountUsableGranules(size_t target);
+    bool TryPrepareNoGcGranules(size_t target, bool claimWarm, bool countCache, NoGcClaimedGranule* claimed, size_t& heldCount);
 
     size_t GetTotalAllocatedBytes();
     size_t GetTotalAllocatedBytesPrecise();
@@ -168,8 +171,8 @@ private:
 
 private:
     // A small cache of free 2 MB regions in front of the free granules. Regular requests take from the cache first,
-    // and the regions that are freed go there, while the cache is below its cap. That keeps the reuse of the regions
-    // that were used recently, and the allocation of a region a pop from a queue.
+    // and the regions that are freed go there, while the cache is below its cap, if they are committed in full. That keeps the reuse
+    // of the regions that were used recently, and the allocation of a region a pop from a queue. (see TryCacheRegion)
     // The cached regions are formatted, have valid headers and are members of the queue, so a header may be read
     // only under the lock of the queue. (the queue is of the Allocator kind)
     SatoriShardedRegionQueue* m_regionCache;

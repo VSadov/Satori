@@ -73,8 +73,15 @@ public:
     // Claims the free granule that has the lowest (or the highest) address. When asked, only among the warm ones.
     // Returns SIZE_MAX if there is none.
     size_t TryClaimGranule(bool warmOnly, bool fromTop);
-    // Claims the granule if it is free.
-    bool TryClaimGranuleAt(size_t granule);
+    // Claims the granule if it is free, and when asked, only if it is warm.
+    bool TryClaimGranuleAt(size_t granule, bool warmOnly = false);
+    // Counts free granules that are committed in full, up to `limit`.
+    size_t CountWarmFreeGranules(size_t limit);
+    // Claims one free granule (warm-only when `warmOnly` is set, cold-only otherwise), backs its card slice and commits
+    // any uncommitted tail without formatting a region, and returns the claimed granule index (or SIZE_MAX if none / `outOfMemory`).
+    size_t TryClaimAndPrecommitGranule(bool warmOnly, bool& outOfMemory);
+    // Publishes a claimed granule whose full range and card slice are committed back to the free bitmap as warm and free.
+    void PublishClaimedWarmGranule(size_t granule);
     // Claims a run of free granules, the lowest (or the highest) one that fits. Returns its first granule or SIZE_MAX.
     // The threads that claim runs must not run this on the same page at the same time, but other threads
     // may claim single granules meanwhile. If one takes a granule from the run, the claim is rolled back and tried again.
@@ -278,6 +285,7 @@ public:
     void ForEachRegion(F lambda);
 
 private:
+    size_t TryClaimColdGranule();
     size_t FindRun(size_t count, bool fromTop, bool warmOnly);
     size_t FreeWord(size_t word, bool warmOnly);
     bool TryClearRun(size_t first, size_t count);

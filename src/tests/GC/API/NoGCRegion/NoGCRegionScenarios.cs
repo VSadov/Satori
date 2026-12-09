@@ -21,6 +21,7 @@ public class NoGCRegionScenarios
 
     // Set by the projects that run the scenarios in other GC configurations. They skip the slowest scenario and run the timed ones shorter.
     private static readonly bool s_quick = Environment.GetEnvironmentVariable("NoGCRegionScenarios_Quick") == "1";
+    private static readonly bool s_satori = GC.GetConfigurationVariables().TryGetValue("SatoriGC", out object satori) && satori is true;
 
     [ThreadStatic]
     private static object t_sink;
@@ -35,9 +36,16 @@ public class NoGCRegionScenarios
             return 100;
         }
 
+        if (Environment.GetEnvironmentVariable("NoGCRegionScenarios_PrecommitLimitChild") == "1")
+        {
+            RunPrecommitLimitChild();
+            return 100;
+        }
+
         var scenarios = new List<(string Name, Action Run)>
         {
             (nameof(NoCollectionsWithinAllowance), NoCollectionsWithinAllowance),
+            (nameof(PrecommittedHeadroomWarmLoopAndAcquisition), PrecommittedHeadroomWarmLoopAndAcquisition),
             (nameof(HugeObjectWithinAllowance), HugeObjectWithinAllowance),
             (nameof(SmallAllowanceExceeded), SmallAllowanceExceeded),
             (nameof(LargeAllowanceExceeded), LargeAllowanceExceeded),
@@ -54,8 +62,10 @@ public class NoGCRegionScenarios
             (nameof(FullCollectionAfterRegion), FullCollectionAfterRegion),
             (nameof(YoungRefsIntoOldSurvive), YoungRefsIntoOldSurvive),
             (nameof(FinalizerOverflowEndsRegion), FinalizerOverflowEndsRegion),
+            (nameof(ErrorPathsHonorSingleRetryAndRecover), ErrorPathsHonorSingleRetryAndRecover),
             (nameof(OomAfterClearingSmallContextKeepsAllocatorConsistent), OomAfterClearingSmallContextKeepsAllocatorConsistent),
             (nameof(StartRacesCollections), StartRacesCollections),
+            (nameof(StartRacesAllocationAndTrimmer), StartRacesAllocationAndTrimmer),
             (nameof(ConcurrentStress), ConcurrentStress),
         };
 
@@ -417,8 +427,8 @@ public class NoGCRegionScenarios
         GC.KeepAlive(keep);
     }
 
-    // With lohSize omitted, the staged reserve covers both small and large allowances and cannot be drained by concurrent
-    // allocators before Start activates the region.
+    // With lohSize omitted, the precommitted headroom covers both small and large allowances and is rechecked in the final pause
+    // before Start activates the region.
     private static void ReserveCoversOmittedLohSplitUnderConcurrentChurn()
     {
         GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
@@ -433,7 +443,7 @@ public class NoGCRegionScenarios
                 var rnd = new Random(100 + t);
                 while (!Volatile.Read(ref stopChurn))
                 {
-                    // Pause before NOGC_ACTIVE so churn happens while Start commits the reserve, without spending the active allowance.
+                    // Pause before NOGC_ACTIVE so churn happens while Start precommits headroom, without spending the active allowance.
                     if (GCSettings.LatencyMode == GCLatencyMode.NoGCRegion)
                     {
                         break;
@@ -448,11 +458,17 @@ public class NoGCRegionScenarios
             churners[i].Start();
         }
 
-        StartRegion(32L * MB);
-        Volatile.Write(ref stopChurn, true);
-        foreach (Thread churner in churners)
+        try
         {
-            churner.Join();
+            StartRegion(32L * MB);
+        }
+        finally
+        {
+            Volatile.Write(ref stopChurn, true);
+            foreach (Thread churner in churners)
+            {
+                churner.Join();
+            }
         }
 
         int[] before = Counts();
@@ -470,7 +486,7 @@ public class NoGCRegionScenarios
         GC.EndNoGCRegion();
         AssertSameCounts(before, after, nameof(ReserveCoversOmittedLohSplitUnderConcurrentChurn));
         // Only the partially-committed regions left by the 4 churners (at most 4 * 2 MB) can top up their commit;
-        // without the 2x reserve and private staging, 52 MB of mixed allocations on a 32 MB region would commit ~20+ MB.
+        // without the 2x headroom verified in the final pause, 52 MB of mixed allocations on a 32 MB region would commit ~20+ MB.
         Assert.True(committedAfter - committedBefore <= 8L * MB,
             $"unexpected commit growth during region: {committedBefore} -> {committedAfter} (+{committedAfter - committedBefore})");
         GC.KeepAlive(keep);
@@ -1100,4 +1116,441 @@ public class NoGCRegionScenarios
         Assert.True(output.ExitStatus.ExitCode == 100,
             $"OOM child exited with {output.ExitStatus.ExitCode}.\nstdout:\n{output.StandardOutput}\nstderr:\n{output.StandardError}");
     }
+
+    // Cold shortfall precommits warm free granules without a GC; a warm near-empty Start/End loop does no GC, no new commit,
+    // and no over-cap decommit; subsequent small and large allocations format real regions directly from that warm headroom.
+    private static void PrecommittedHeadroomWarmLoopAndAcquisition()
+    {
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+        long committedCold = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        int[] beforeCold = Counts();
+
+        StartRegion(64L * MB, 16L * MB);
+        long committedWarm = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        GC.EndNoGCRegion();
+        long committedAfterEnd = GC.GetGCMemoryInfo().TotalCommittedBytes;
+
+        if (s_satori)
+        {
+            AssertSameCounts(beforeCold, Counts(), "cold shortfall Start/End");
+            Assert.True(committedWarm - committedCold >= 60L * MB,
+                $"expected cold shortfall to precommit >= 60 MB: {committedCold} -> {committedWarm}");
+            Assert.Equal(committedWarm, committedAfterEnd);
+        }
+
+        int[] beforeWarmLoop = Counts();
+        long committedBeforeLoop = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        for (int i = 0; i < 50; i++)
+        {
+            StartRegion(64L * MB, 16L * MB);
+            if ((i & 7) == 0)
+            {
+                t_sink = new byte[128];
+                t_sink = null;
+            }
+
+            GC.EndNoGCRegion();
+        }
+
+        long committedAfterLoop = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        if (s_satori)
+        {
+            AssertSameCounts(beforeWarmLoop, Counts(), "warm Start/End loop");
+            Assert.Equal(committedBeforeLoop, committedAfterLoop);
+        }
+
+        StartRegion(64L * MB, 16L * MB);
+        int[] beforeAcquire = Counts();
+        long committedBeforeAcquire = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        var kept = new List<object>[4];
+        RunOnThreads(kept.Length, t =>
+        {
+            var local = new List<object>(64);
+            Churn(9L * MB, new Random(700 + t), local, keepEvery: 500);
+            for (int i = 0; i < 30; i++)
+            {
+                local.Add(new byte[100 * 1024]);
+            }
+
+            kept[t] = local;
+        });
+
+        long committedAfterAcquire = GC.GetGCMemoryInfo().TotalCommittedBytes;
+        int[] afterAcquire = Counts();
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        GC.EndNoGCRegion();
+        AssertSameCounts(beforeAcquire, afterAcquire, nameof(PrecommittedHeadroomWarmLoopAndAcquisition));
+        if (s_satori)
+        {
+            // At most already-live partially committed thread regions can top up; new regions come from the warm granules.
+            Assert.True(committedAfterAcquire - committedBeforeAcquire <= 4L * MB,
+                $"expected warm granules to satisfy region claims without cold commit: {committedBeforeAcquire} -> {committedAfterAcquire}");
+        }
+
+        GC.KeepAlive(kept);
+    }
+
+    // Start racing concurrent small/large allocation and an active background trimmer publishes NoGCRegion before resuming
+    // from the final pause and stops trimming for the duration of the active region.
+    private static void StartRacesAllocationAndTrimmer()
+    {
+        if (s_satori && !s_quick)
+        {
+            // Precommit ~256 MB of free granules, let the 5s commit hold expire, then run two quick Gen1 GCs so the first
+            // trimmer pass marks the granules seen-free and the second pass actively pace-decommits while Start races it.
+            StartRegion(128L * MB);
+            GC.EndNoGCRegion();
+            Thread.Sleep(5200);
+            GC.Collect(1, GCCollectionMode.Forced, blocking: true);
+            Thread.Sleep(50);
+            GC.Collect(1, GCCollectionMode.Forced, blocking: true);
+            Thread.Sleep(15);
+        }
+
+        var errors = new ConcurrentQueue<Exception>();
+        int stop = 0;
+        // odd while the main thread is inside an active region
+        int regionEpoch = 0;
+
+        var workers = new Thread[4];
+        for (int i = 0; i < workers.Length; i++)
+        {
+            int t = i;
+            workers[i] = new Thread(() =>
+            {
+                try
+                {
+                    var rnd = new Random(900 + t);
+                    while (Volatile.Read(ref stop) == 0)
+                    {
+                        int epoch = Volatile.Read(ref regionEpoch);
+                        if ((epoch & 1) != 0)
+                        {
+                            GCLatencyMode mode = GCSettings.LatencyMode;
+                            // The main thread may have ended the region after the first read.
+                            // The mode counts only if the epoch did not move in the meantime.
+                            Interlocked.MemoryBarrier();
+                            if (Volatile.Read(ref regionEpoch) == epoch)
+                            {
+                                Assert.Equal(GCLatencyMode.NoGCRegion, mode);
+                            }
+                        }
+
+                        // Allocate outside active regions so mutators race ENTERING, shortfall precommit, and the final pause;
+                        // if RestartEE ever resumed mutators before publishing NOGC_ACTIVE, 4 threads allocating 96 KB arrays
+                        // would blow past the tight 4 MB LOH budget below.
+                        if (GCSettings.LatencyMode == GCLatencyMode.NoGCRegion)
+                        {
+                            Thread.Yield();
+                            continue;
+                        }
+
+                        t_sink = (rnd.Next(8) == 0) ? new byte[96 * 1024] : new byte[rnd.Next(64, 1024)];
+                    }
+
+                    t_sink = null;
+                }
+                catch (Exception e)
+                {
+                    errors.Enqueue(e);
+                }
+            });
+            workers[i].Start();
+        }
+
+        try
+        {
+            int iterations = s_quick ? 12 : 25;
+            for (int i = 0; i < iterations && errors.IsEmpty; i++)
+            {
+                if ((i & 3) == 1)
+                {
+                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                }
+
+                StartRegion(24L * MB, 4L * MB);
+                int[] before = Counts();
+                long committedAtActivation = GC.GetGCMemoryInfo().TotalCommittedBytes;
+                Interlocked.Increment(ref regionEpoch);
+
+                Churn(2L * MB, new Random(1100 + i));
+                t_sink = new byte[128 * 1024];
+                t_sink = null;
+
+                long committedBeforeEnd = GC.GetGCMemoryInfo().TotalCommittedBytes;
+                int[] after = Counts();
+                Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+                Interlocked.Increment(ref regionEpoch);
+                GC.EndNoGCRegion();
+
+                AssertSameCounts(before, after, $"{nameof(StartRacesAllocationAndTrimmer)} iteration {i}");
+                if (s_satori)
+                {
+                    Assert.True(committedBeforeEnd >= committedAtActivation,
+                        $"trimmer decommitted during active region: {committedAtActivation} -> {committedBeforeEnd}");
+                }
+            }
+        }
+        finally
+        {
+            if ((regionEpoch & 1) != 0)
+            {
+                Interlocked.Increment(ref regionEpoch);
+            }
+
+            Volatile.Write(ref stop, 1);
+            foreach (Thread worker in workers)
+            {
+                worker.Join();
+            }
+        }
+
+        if (!errors.IsEmpty)
+        {
+            throw new AggregateException(errors);
+        }
+    }
+
+    private static void ErrorPathsHonorSingleRetryAndRecover()
+    {
+        if (s_satori)
+        {
+            Assert.False(GC.TryStartNoGCRegion(long.MaxValue));
+        }
+        else
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(static () => GC.TryStartNoGCRegion(long.MaxValue));
+        }
+        Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+
+        ulong available = (ulong)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        if (available > 0 && available <= (ulong)(long.MaxValue - 64L * MB))
+        {
+            long overLimit = (long)available + 32L * MB;
+            int[] before = Counts();
+            Assert.False(GC.TryStartNoGCRegion(overLimit, disallowFullBlockingGC: true));
+            AssertSameCounts(before, Counts(), "over physical limit with disallowFullBlockingGC");
+            Assert.False(GC.TryStartNoGCRegion(overLimit, disallowFullBlockingGC: false));
+            if (s_satori)
+            {
+                AssertSameCounts(before, Counts(), "over physical limit without disallowFullBlockingGC");
+            }
+        }
+
+        if (!s_satori ||
+            !OperatingSystem.IsWindows() ||
+            IntPtr.Size < 8 ||
+            !OutOfProcessTest.OutOfProcessTestsSupported)
+        {
+            return;
+        }
+
+        string processPath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(processPath))
+        {
+            return;
+        }
+
+        var psi = new ProcessStartInfo(processPath)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+
+        string entryArg = Environment.GetCommandLineArgs()[0];
+        if (!Utilities.IsNativeAot && entryArg.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.ArgumentList.Add(entryArg);
+        }
+
+        psi.Environment["NoGCRegionScenarios_PrecommitLimitChild"] = "1";
+
+        ProcessTextOutput output = Process.RunAndCaptureText(psi, TimeSpan.FromMinutes(2));
+        Assert.True(output.ExitStatus.ExitCode == 100,
+            $"Precommit-limit child exited with {output.ExitStatus.ExitCode}.\nstdout:\n{output.StandardOutput}\nstderr:\n{output.StandardError}");
+    }
+
+    private static object s_reclaimableGarbage;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void StageReclaimableLargeArraysOnThread(int count, int bytesPerArray)
+    {
+        var thread = new Thread(() =>
+        {
+            var held = new byte[count][];
+            for (int i = 0; i < held.Length; i++)
+            {
+                held[i] = new byte[bytesPerArray];
+            }
+
+            Volatile.Write(ref s_reclaimableGarbage, held);
+        });
+        thread.Start();
+        thread.Join();
+    }
+
+    private static void RunPrecommitLimitChild()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        // Pre-JIT the Start/End/Collect/Allocate helpers before capping commit so JIT native allocations are already done.
+        StartRegion(4L * MB, 2L * MB);
+        Churn(512 * 1024, new Random(1));
+        t_sink = new byte[100 * 1024];
+        t_sink = null;
+        GC.EndNoGCRegion();
+        StageReclaimableLargeArraysOnThread(2, 100 * 1024);
+        Volatile.Write(ref s_reclaimableGarbage, null);
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+        Assert.True(K32GetProcessMemoryInfo(GetCurrentProcess(), out PROCESS_MEMORY_COUNTERS_EX pmc, (uint)Marshal.SizeOf<PROCESS_MEMORY_COUNTERS_EX>()));
+        nuint baseCommit = pmc.PrivateUsage;
+
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        Assert.NotEqual(IntPtr.Zero, job);
+        try
+        {
+            SetJobProcessCommitLimit(job, baseCommit + (nuint)(96 * MB));
+            Assert.True(AssignProcessToJobObject(job, GetCurrentProcess()),
+                $"AssignProcessToJobObject failed with Win32 error {Marshal.GetLastWin32Error()}");
+
+            // Hold ~50 MB in live LOH regions so ~46 MB of commit remains under the 96 MB cap, while a (56 MB, 16 MB) region needs 60 MB of headroom.
+            StageReclaimableLargeArraysOnThread(440, 100 * 1024);
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+            // 1. Mid-shortfall VirtualCommit failure with disallowFullBlockingGC: 0 GCs, claims released, partial commits accounted.
+            int[] beforeDisallow = Counts();
+            Assert.False(GC.TryStartNoGCRegion(56L * MB, 16L * MB, disallowFullBlockingGC: true));
+            AssertSameCounts(beforeDisallow, Counts(), "shortfall OOM with disallowFullBlockingGC");
+            Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+
+            // 2. Unrecoverable shortfall with disallowFullBlockingGC == false: honors the single full-GC retry (1 Gen2, not more),
+            //    and Checked VerifyGranules inside that GC validates zero leaked claims and exact commit accounting.
+            int gen2BeforeFail = GC.CollectionCount(2);
+            Assert.False(GC.TryStartNoGCRegion(56L * MB, 16L * MB, disallowFullBlockingGC: false));
+            Assert.Equal(gen2BeforeFail + 1, GC.CollectionCount(2));
+            Assert.NotEqual(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+
+            // Trim back the partial warm granules from the failed retry, then drop the root without collecting yet.
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Volatile.Write(ref s_reclaimableGarbage, null);
+
+            // 3. Without a GC, the ~50 MB of uncollected regions still block disallowFullBlockingGC == true (0 GCs),
+            //    while disallowFullBlockingGC == false reclaims them in 1 full GC and activates the region on retry.
+            int[] beforeRecoverDisallow = Counts();
+            Assert.False(GC.TryStartNoGCRegion(56L * MB, 16L * MB, disallowFullBlockingGC: true));
+            AssertSameCounts(beforeRecoverDisallow, Counts(), "reclaimable shortfall with disallowFullBlockingGC");
+
+            int gen2BeforeRecover = GC.CollectionCount(2);
+            Assert.True(GC.TryStartNoGCRegion(56L * MB, 16L * MB, disallowFullBlockingGC: false));
+            Assert.Equal(gen2BeforeRecover + 1, GC.CollectionCount(2));
+            Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+
+            int[] duringRecovered = Counts();
+            Churn(20L * MB, new Random(2));
+            for (int i = 0; i < 80; i++)
+            {
+                t_sink = new byte[100 * 1024];
+            }
+
+            t_sink = null;
+            AssertSameCounts(duringRecovered, Counts(), "allocations inside recovered region");
+            GC.EndNoGCRegion();
+
+            SetJobProcessCommitLimit(job, baseCommit + (nuint)(512 * MB));
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        }
+        finally
+        {
+            Volatile.Write(ref s_reclaimableGarbage, null);
+            CloseHandle(job);
+        }
+    }
+
+    private static void SetJobProcessCommitLimit(IntPtr job, nuint processMemoryLimit)
+    {
+        const int JobObjectExtendedLimitInformation = 9;
+        const uint JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100;
+
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        info.ProcessMemoryLimit = processMemoryLimit;
+        Assert.True(SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref info, (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()),
+            $"SetInformationJobObject failed with Win32 error {Marshal.GetLastWin32Error()}");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_MEMORY_COUNTERS_EX
+    {
+        public uint cb;
+        public uint PageFaultCount;
+        public nuint PeakWorkingSetSize;
+        public nuint WorkingSetSize;
+        public nuint QuotaPeakPagedPoolUsage;
+        public nuint QuotaPagedPoolUsage;
+        public nuint QuotaPeakNonPagedPoolUsage;
+        public nuint QuotaNonPagedPoolUsage;
+        public nuint PagefileUsage;
+        public nuint PeakPagefileUsage;
+        public nuint PrivateUsage;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public nuint MinimumWorkingSetSize;
+        public nuint MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public nuint Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public nuint ProcessMemoryLimit;
+        public nuint JobMemoryLimit;
+        public nuint PeakProcessMemoryUsed;
+        public nuint PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool K32GetProcessMemoryInfo(IntPtr process, out PROCESS_MEMORY_COUNTERS_EX ppsmemCounters, uint cb);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr hJob, int jobObjectInfoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
 }

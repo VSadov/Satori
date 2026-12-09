@@ -219,7 +219,7 @@ SatoriRegion* SatoriAllocator::GetRegionLongLived(size_t regionSize, size_t comm
 // Gets a region of the given size from the free granules of the pages, and adds a page if there are none.
 // A regular request first takes a region from the cache, and then claims the lowest free granules,
 // the ones that are committed in full first. A request for a long-lived region takes the highest ones.
-// A request that needs memory committed (commitSize) does not take a region from the cache, which has whatever its last owner committed.
+// The cache has only regions that are committed in full, so a region from it has what any commitSize asks for. (see TryCacheRegion)
 SatoriRegion* SatoriAllocator::GetRegionCore(size_t regionSize, bool longLived, size_t commitSize)
 {
     _ASSERTE(regionSize % Satori::REGION_SIZE_GRANULARITY == 0);
@@ -231,12 +231,11 @@ SatoriRegion* SatoriAllocator::GetRegionCore(size_t regionSize, bool longLived, 
 tryAgain:
     // The regular page adds that complete after this are not seen by the search for regions below. (see the add of a page)
     int32_t pageAddsCompleted = VolatileLoad(&m_pageAddsCompleted);
-    if (granules == 1 && !longLived && commitSize == 0)
+    if (granules == 1 && !longLived)
     {
-        region = m_regionCache->TryPop();
+        region = TryGetCachedRegion();
         if (region)
         {
-            Interlocked::Decrement(&m_regionCacheCount);
             return region;
         }
     }
@@ -343,8 +342,8 @@ tryAgain:
     }
 
     // Most likely out of memory, and the page-add lock is not held here. A request for one granule can still get a region
-    // from the cache: it is formatted, and needs no commit. A long-lived region has not tried the cache before, and the regular one only did at the start.
-    // Not a request that needs memory committed.
+    // from the cache: it is committed in full, and needs no commit. A long-lived region has not tried the cache before, and the regular one only did at the start.
+    // Not a request that needs memory committed: the structures of the GC are allocated that way, the first of them before the cache exists. (see Initialize)
 failed:
     if (granules == 1 && commitSize == 0)
     {
@@ -371,13 +370,14 @@ void SatoriAllocator::LeavePageAdd(bool locked, bool escaped)
     }
 }
 
-// A region from the cache. It is formatted, so it needs no commit.
+// A region from the cache. It is formatted and committed in full, so it needs no commit. (see TryCacheRegion)
 SatoriRegion* SatoriAllocator::TryGetCachedRegion()
 {
     SatoriRegion* region = m_regionCache->TryPop();
     if (region)
     {
         Interlocked::Decrement(&m_regionCacheCount);
+        _ASSERTE(region->IsFullyCommitted());
     }
 
     return region;
@@ -545,10 +545,13 @@ void SatoriAllocator::ReturnRegion(SatoriRegion* region)
     }
 }
 
-// Puts a 2 MB region that its owner no longer uses at the front of the cache, if the cache is not full.
+// Puts a 2 MB region that its owner no longer uses at the front of the cache, if it is committed in full and the cache is not full.
+// So a region from the cache needs no commit, and the count of the cache is a count of regions that are ready. (see CountUsableGranules)
+// A region that is committed in part goes to the free granules, where its page keeps what it has committed: a claim commits only
+// the rest, (see SatoriPage::FormatClaimed) and the trimmer can decommit it.
 bool SatoriAllocator::TryCacheRegion(SatoriRegion* region)
 {
-    if (region->Size() != Satori::REGION_SIZE_GRANULARITY)
+    if (region->Size() != Satori::REGION_SIZE_GRANULARITY || !region->IsFullyCommitted())
     {
         return false;
     }
@@ -573,8 +576,6 @@ bool SatoriAllocator::TryCacheRegion(SatoriRegion* region)
 //  - The sweep after a GC is done before the next GC scans a stack. (see DrainDeferredSweepQueueConcurrent)
 //  - A GC frees regions in the phases that scan no stacks, with all the helpers out of the phase in between. (see RunWithHelp)
 //  - The trimmer frees the regions from the cache only while no GC marks.
-//  - A no-GC region frees the regions that it parked in the cache only while no GC runs and none can start: at its start, after
-//    its confirmation pause, and when it ends, before it allows collections again. (see SatoriRecycler::StartNoGcRegion)
 //    A thread-local GC scans only its own stack, and only for pointers into its own region. It does not use the region map.
 // What can run while a thread scans a stack does not free a region. A claim commits what the first use of its region needs before it
 // publishes the region, and a claim that fails gives back granules that no thread has seen as a region. (see SatoriPage::FormatClaimed)
@@ -1047,7 +1048,7 @@ void SatoriAllocator::UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext* c
 // A no-GC region blocks thread-local collections: the region goes on untracked. Otherwise the same as ThreadLocalCollectAndRetry.
 // A window limit still retries the allocation, an exhausted span does not.
 // Nothing between the check and the collection may poll for suspension: the confirmation pause of a starting no-GC region
-// then sees every collection that passed the check before admission closed. (see SatoriRecycler::WaitForCollectionsToDrain)
+// then sees every collection that passed the check before admission closed. (see SatoriRecycler::StartNoGcRegion)
 // Inline, so that it adds no frame to the stack-depth-based collection windows. (see ThreadLocalCollectAndRetry)
 FORCEINLINE bool SatoriAllocator::GatedThreadLocalCollectAndRetry(SatoriRegion* region, size_t allocBytes, size_t size, ThreadLocalCollectionTrigger trigger)
 {
@@ -1656,7 +1657,7 @@ SatoriObject* SatoriAllocator::AllocRegularShared(SatoriAllocationContext* conte
 // They run only on regions that are live: in the precise mode a reference is to a live object, and a card group is set only for a live region.
 // In the conservative mode a marker can follow a candidate pointer to a region that is not live any more, so no region is freed into the
 // free granules while a thread may scan a stack. (see FreeToBitmap)
-static SatoriRegion* TryTakeReusableNext(SatoriPage* page, SatoriRegion* region, size_t minFree)
+static SatoriRegion* TryTakeReusableNext(SatoriPage* page, SatoriRegion* region, size_t minFree, bool requireFullyCommitted)
 {
     SatoriRegion* result = nullptr;
 
@@ -1671,6 +1672,7 @@ static SatoriRegion* TryTakeReusableNext(SatoriPage* page, SatoriRegion* region,
         if (nextContainingQueue &&
             page->Heap()->Recycler()->IsReusableQueue(nextContainingQueue) &&
             next->CanFitAllocation(minFree) &&
+            (!requireFullyCommitted || next->IsFullyCommitted()) &&
             nextContainingQueue->TryRemove(next))
         {
             result = next;
@@ -1687,6 +1689,7 @@ static SatoriRegion* TryTakeReusableNext(SatoriPage* page, SatoriRegion* region,
 void SatoriAllocator::TryGetRegularRegion(SatoriRegion*& region, size_t size)
 {
     size_t minFree = size + Satori::MIN_FREE_SIZE;
+    bool requireFullyCommitted = m_heap->Recycler()->IsNoGcRegionActive();
 
     // opportunistically try get the next region, if available
     SatoriPage* page = nullptr;
@@ -1697,7 +1700,7 @@ void SatoriAllocator::TryGetRegularRegion(SatoriRegion*& region, size_t size)
         page = region->ContainingPage();
         nextStart = region->End();
 
-        SatoriRegion* next = TryTakeReusableNext(page, region, minFree);
+        SatoriRegion* next = TryTakeReusableNext(page, region, minFree, requireFullyCommitted);
         if (next)
         {
             region = next;
@@ -1710,19 +1713,26 @@ void SatoriAllocator::TryGetRegularRegion(SatoriRegion*& region, size_t size)
 
     if (region == nullptr)
     {
-        // The granule right after the region, if it is free. That keeps the regions of a thread together.
+        // The granule right after the region, if it is free and already committed in full. That keeps the regions of a thread together
+        // without formatting a cold granule ahead of warm capacity or cached regions.
         // Free memory has no header to read, so this takes a claim and nothing else.
-        // Not while a no-GC region is active: the regions that it parked in the cache are committed already. (see SatoriRecycler::StartNoGcRegion)
-        if (page && nextStart < page->End() && !m_heap->Recycler()->IsNoGcRegionActive())
+        if (page && nextStart < page->End())
         {
             size_t granule = (nextStart - page->Start()) >> Satori::REGION_BITS;
-            if (page->TryClaimGranuleAt(granule))
+            if (page->TryClaimGranuleAt(granule, /* warmOnly */ true))
             {
-                region = page->FormatClaimed(granule, 1, /* commitSize */ 0);
-                if (region)
+                if (page->IsCommittedInFull(granule, 1))
                 {
-                    _ASSERTE(region->NothingMarked());
-                    return;
+                    region = page->FormatClaimed(granule, 1, /* commitSize */ 0);
+                    if (region)
+                    {
+                        _ASSERTE(region->NothingMarked());
+                        return;
+                    }
+                }
+                else
+                {
+                    page->PublishFreeGranules(granule, 1);
                 }
             }
         }
