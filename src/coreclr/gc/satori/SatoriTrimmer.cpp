@@ -119,7 +119,8 @@ void SatoriTrimmer::Loop()
     size_t peaks[2] = { 0, 0 };
     int64_t peakRotationTs = lastBlockingGcTs;
 
-    // The last pass left free committed memory. If no GC comes, a later pass will decommit it, as the budget shrinks.
+    // The last pass left free committed memory, or regions in the cache. If no GC comes, a later pass will drain the cache
+    // and decommit the memory, as the budget shrinks.
     bool leftWork = false;
 
     while (true)
@@ -317,7 +318,8 @@ void SatoriTrimmer::Loop()
             }
         );
 
-        leftWork = m_heap->FreeCommittedBytes() != 0;
+        // The regions in the cache are not counted as free, but only an idle pass drains them, so they are work left too.
+        leftWork = m_heap->FreeCommittedBytes() != 0 || m_heap->Allocator()->HasCachedRegions();
     }
 }
 

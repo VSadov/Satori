@@ -69,6 +69,8 @@ public:
     // Gives the regions from the cache back to the free granules of their pages, where the trimmer can see them.
     // Only where no thread scans a stack: in the trimmer, or in a trim on request after the GC has marked.
     void DrainRegionCache();
+    // A snapshot. The count is ahead of the queue, (see TryCacheRegion) so a region on its way into the cache counts.
+    bool HasCachedRegions() { return m_regionCacheCount != 0; }
 
     // For a no-GC region: counts distinct ordinary granules that are already committed in full (the regions in the cache first,
     // then free-and-warm granules, up to `target`), and claims/precommits any shortfall without formatting regions.
