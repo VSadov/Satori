@@ -67,8 +67,7 @@
 //    quiet pause that commits any remaining residual on existing pages with no time cap. Collection counts change only if preparation
 //    had to fall back to the single full blocking GC retry. It also does not suspend the runtime to deliver a callback.
 //  - The stock GC treats the start as a full blocking GC. Satori collects neither at the start, unless preparation falls back to its
-//    single full blocking GC, nor because of the region after it ends. Skipping cards during the region would save the barrier a little
-//    for stores of young references into old objects, but would make the first GC after every region a full GC.
+//    single full blocking GC, nor because of the region after it ends.
 //  - After an early end, EndNoGcRegion reports induced or allocation exceeded. The stock GC reports not in progress then. All three throw.
 //  - Large and pinned objects, and small ones that the large allocator serves, are charged by their size. The bytes that are already
 //    in the allocation context of a thread at the start are not charged.
@@ -112,26 +111,20 @@ struct SatoriNoGcTestState
     int64_t Pause1CardlessGranulesOnly;
 
     int64_t QuietPrepPauses;
-    int64_t ActivatedInPause;
     int64_t ColdCommitsPause1;
     int64_t ColdCommitsOutsidePause;
     int64_t ColdCommitsPause2;
     int64_t PageAddsSucceeded;
     int64_t PageAddsFailed;
-    int64_t FallbackFullGcs;
     int64_t TargetGranules;
     int64_t CachedAtFirstCount;
-    int64_t UsableAfterOutsidePrep;
     int64_t UsableAtPause2Start;
-    int64_t UsableAtActivation;
     int64_t Pause2ElapsedUs;
-    int64_t TrimmerWorkDuringActive;
     int64_t Pause1SearchChecks;
     int64_t Pause1CardCommitsStarted;
     int64_t Pause1PayloadCommitsStarted;
     // The SatoriPrecommitPoint at which the Pause 1 precommit stopped on its deadline, or 0.
     int64_t Pause1ExpiredAt;
-    int64_t Pause1VerifyProblems;
     int64_t CanDecommitCards;
     // Uncapped usable counts in Pause 1 right before and after the Checked finalization queue is grown, or -1.
     int64_t UsableBeforeQueueResize;
@@ -204,15 +197,6 @@ bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point)
 bool SatoriWantsNoGcCardlessGranules()
 {
     return s_deterministicPause1Active && s_noGcTestState != nullptr && s_noGcTestState->Pause1CardlessGranulesOnly != 0;
-}
-
-void SatoriNoteTrimmerActivePass(bool isNoGcActive)
-{
-    _ASSERTE(!isNoGcActive);
-    if (isNoGcActive && s_noGcTestState != nullptr)
-    {
-        Interlocked::ExchangeAdd64(&s_noGcTestState->TrimmerWorkDuringActive, (int64_t)1);
-    }
 }
 #endif
 
@@ -488,24 +472,19 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     {
         testState->OutsidePrepReached = 0;
         testState->QuietPrepPauses = 0;
-        testState->ActivatedInPause = 0;
         testState->ColdCommitsPause1 = 0;
         testState->ColdCommitsOutsidePause = 0;
         testState->ColdCommitsPause2 = 0;
         testState->PageAddsSucceeded = 0;
         testState->PageAddsFailed = 0;
-        testState->FallbackFullGcs = 0;
         testState->TargetGranules = 0;
         testState->CachedAtFirstCount = -1;
-        testState->UsableAfterOutsidePrep = 0;
         testState->UsableAtPause2Start = 0;
-        testState->UsableAtActivation = 0;
         testState->Pause2ElapsedUs = 0;
         testState->Pause1SearchChecks = 0;
         testState->Pause1CardCommitsStarted = 0;
         testState->Pause1PayloadCommitsStarted = 0;
         testState->Pause1ExpiredAt = 0;
-        testState->Pause1VerifyProblems = 0;
         testState->CanDecommitCards = SatoriUtil::CanDecommitCardSlices() ? 1 : 0;
         testState->UsableBeforeQueueResize = -1;
         testState->UsableAfterQueueResize = -1;
@@ -554,7 +533,7 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
 
     SatoriAllocator* allocator = m_heap->Allocator();
 
-    auto activateNoGc = [&](int pauseOrdinal)
+    auto activateNoGc = [&]()
     {
         _ASSERTE(m_gcState == GC_STATE_NONE && m_deferredSweepCount == 0);
         _ASSERTE(!m_trimmer.IsActive());
@@ -575,15 +554,6 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         m_noGcEndStatus = end_no_gc_success;
 
         _ASSERTE(allocator->CountUsableGranules(regions) >= regions);
-#if _DEBUG
-        if (testState != nullptr)
-        {
-            testState->UsableAtActivation = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
-            testState->ActivatedInPause = pauseOrdinal;
-        }
-#else
-        (void)pauseOrdinal;
-#endif
 
         Interlocked::Exchange(&m_noGcState, NOGC_ACTIVE);
     };
@@ -750,14 +720,13 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
 #if _DEBUG
             if (testState != nullptr)
             {
-                testState->Pause1VerifyProblems += (int64_t)m_heap->VerifyGranules(/* report */ true);
-                _ASSERTE(testState->Pause1VerifyProblems == 0);
+                _ASSERTE(m_heap->VerifyGranules(/* report */ true) == 0);
             }
 #endif
 
             if (usable >= regions)
             {
-                activateNoGc(1);
+                activateNoGc();
                 activated = true;
             }
         }
@@ -790,21 +759,17 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         }
 
 #if _DEBUG
-        if (testState != nullptr)
+        if (testState != nullptr && testState->SignalAfterOutsidePrep != 0)
         {
-            testState->UsableAfterOutsidePrep = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
-            if (testState->SignalAfterOutsidePrep != 0)
+            VolatileStore(&testState->OutsidePrepReached, (int64_t)1);
+            uint32_t waitPasses = 0;
+            while (VolatileLoad(&testState->ResumeToPause2) == 0)
             {
-                VolatileStore(&testState->OutsidePrepReached, (int64_t)1);
-                uint32_t waitPasses = 0;
-                while (VolatileLoad(&testState->ResumeToPause2) == 0)
+                GCToEEInterface::GcPoll();
+                YieldProcessor();
+                if ((++waitPasses & 127) == 0)
                 {
-                    GCToEEInterface::GcPoll();
-                    YieldProcessor();
-                    if ((++waitPasses & 127) == 0)
-                    {
-                        GCToOSInterface::YieldThread(0);
-                    }
+                    GCToOSInterface::YieldThread(0);
                 }
             }
         }
@@ -864,7 +829,7 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
 
         if (usable >= regions)
         {
-            activateNoGc(2);
+            activateNoGc();
             activated = true;
         }
 
@@ -889,12 +854,6 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         // Same as the stock GC: one full blocking collection to make room. Aggressive also returns free memory to the OS.
         // The state is NONE, so the collection does not need m_noGcLock.
         collected = true;
-#if _DEBUG
-        if (testState != nullptr)
-        {
-            testState->FallbackFullGcs++;
-        }
-#endif
         Collect(2, /* force */ true, /* blocking */ true, /* compact */ true, /* aggressive */ true);
     }
 }

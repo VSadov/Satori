@@ -39,10 +39,6 @@
 #include "SatoriRegion.h"
 #include "SatoriRegion.inl"
 
-#if _DEBUG
-void SatoriNoteTrimmerActivePass(bool isNoGcActive);
-#endif
-
 void SatoriTrimmer::Initialize(SatoriHeap* heap)
 {
     m_lastGen2Count = 0;
@@ -181,9 +177,7 @@ void SatoriTrimmer::Loop()
         // The pass starts with the permission to run. The wait above can end without asking for it (when the last pass took longer than
         // a round interval), and a GC could be in progress then. In the conservative mode a GC marks only while the trimmer is not active.
         StopAndWait();
-#if _DEBUG
-        SatoriNoteTrimmerActivePass(recycler->IsNoGcRegionActive());
-#endif
+        _ASSERTE(!recycler->IsNoGcRegionActive());
         if (lastPassTs - lastGcSeenTs >= roundInterval)
         {
             idleRounds = min(idleRounds + 1, 63);
@@ -246,9 +240,7 @@ void SatoriTrimmer::Loop()
                         StopAndWait();
                     }
 
-#if _DEBUG
-                    SatoriNoteTrimmerActivePass(recycler->IsNoGcRegionActive());
-#endif
+                    _ASSERTE(!recycler->IsNoGcRegionActive());
 
                     if (checkForGc())
                     {
