@@ -710,15 +710,16 @@ private:
         return (int)((state >> WORKER_TOTAL_SHIFT) & WORKER_COUNT_MASK);
     }
 
-    FORCEINLINE static int WorkerBusy(size_t state)
+    // Workers that can pick up an invite without spawning a new thread: spinners and waiters on m_workerGate.
+    FORCEINLINE static int WorkerAvailable(size_t state)
     {
-        return WorkerActive(state) + WorkerBusyInactive(state);
+        return WorkerTotal(state) - WorkerActive(state) - WorkerBusyInactive(state);
     }
 
     FORCEINLINE static void ValidateWorkerState(size_t state)
     {
         _ASSERTE((state & ~WORKER_VALID_BITS) == 0);
-        _ASSERTE(WorkerActive(state) + WorkerSpinning(state) + WorkerBusyInactive(state) <= WorkerTotal(state));
+        _ASSERTE(WorkerSpinning(state) <= WorkerAvailable(state));
     }
 
     FORCEINLINE int ActiveWorkers()
@@ -746,6 +747,21 @@ private:
 
         ValidateWorkerState(prev);
         state = prev;
+        return false;
+    }
+
+    FORCEINLINE bool TryClaimSpinningInvite(size_t& state)
+    {
+        _ASSERTE(WorkerSpinning(state) > 0);
+        while (state & WORKER_STATE_SIGNALED)
+        {
+            size_t next = (state - WORKER_ONE_SPINNER + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
+            if (TryUpdateWorkerState(next, state))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 

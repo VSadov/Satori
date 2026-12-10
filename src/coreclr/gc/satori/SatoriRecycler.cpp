@@ -389,13 +389,9 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
         for (;;)
         {
             state = VolatileLoad(&recycler->m_workerState);
-            while (state & WORKER_STATE_SIGNALED)
+            if (recycler->TryClaimSpinningInvite(state))
             {
-                size_t next = (state - WORKER_ONE_SPINNER + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
-                if (recycler->TryUpdateWorkerState(next, state))
-                {
-                    goto released;
-                }
+                goto released;
             }
 
             // spin for ~10 microseconds (GcSpin)
@@ -428,14 +424,9 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                 }
 
                 state = VolatileLoad(&recycler->m_workerState);
-                while (state & WORKER_STATE_SIGNALED)
+                if (recycler->TryClaimSpinningInvite(state))
                 {
-                    // Atomically stop counting as spinning, count as active, and claim the gate.
-                    size_t next = (state - WORKER_ONE_SPINNER + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
-                    if (recycler->TryUpdateWorkerState(next, state))
-                    {
-                        goto released;
-                    }
+                    goto released;
                 }
 
                 now = minipal_hires_ticks();
@@ -458,82 +449,74 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             state = VolatileLoad(&recycler->m_workerState);
             for (;;)
             {
-                if (state & WORKER_STATE_SIGNALED)
+                if (recycler->TryClaimSpinningInvite(state))
                 {
-                    size_t next = (state - WORKER_ONE_SPINNER + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
-                    if (recycler->TryUpdateWorkerState(next, state))
-                    {
-                        goto released;
-                    }
+                    goto released;
                 }
-                else
+
+                if (recycler->TryUpdateWorkerState(state - WORKER_ONE_SPINNER, state))
                 {
-                    if (recycler->TryUpdateWorkerState(state - WORKER_ONE_SPINNER, state))
-                    {
-                        break;
-                    }
+                    break;
                 }
             }
 
             // Wait returns true if was woken up.
             if (!recycler->m_workerGate.TimedWait(10000))
             {
-                // We timed out without consuming a wake. If an invite is pending and no other worker can take it
-                // (within MaxWorkers), claim it instead of retiring; otherwise atomically unregister and exit.
+                // We timed out without consuming a wake. If an invite is pending and no other worker is available
+                // to take it (within MaxWorkers), claim it instead of retiring; otherwise unregister and exit.
                 int maxWorkers = -1;
                 state = VolatileLoad(&recycler->m_workerState);
                 for (;;)
                 {
-                    int remaining = WorkerTotal(state) - 1;
-                    if ((state & WORKER_STATE_SIGNALED) && remaining <= WorkerBusy(state))
+                    _ASSERTE(WorkerAvailable(state) >= 1);
+                    bool claim = false;
+                    if ((state & WORKER_STATE_SIGNALED) && WorkerAvailable(state) == 1)
                     {
                         if (maxWorkers < 0)
                         {
                             maxWorkers = recycler->MaxWorkers();
                         }
 
-                        if (remaining < maxWorkers)
-                        {
-                            size_t next = (state + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
-                            if (recycler->TryUpdateWorkerState(next, state))
-                            {
-                                goto released;
-                            }
-
-                            continue;
-                        }
+                        claim = WorkerTotal(state) <= maxWorkers;
                     }
 
-                    if (recycler->TryUpdateWorkerState(state - WORKER_ONE_TOTAL, state))
+                    size_t next = claim ?
+                        (state + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED :
+                        state - WORKER_ONE_TOTAL;
+                    if (recycler->TryUpdateWorkerState(next, state))
                     {
+                        if (claim)
+                        {
+                            goto released;
+                        }
+
                         return;
                     }
                 }
             }
 
-            // Clear the pending-wake flag; claim the gate immediately if signaled, or re-enter spinning.
+            // Acknowledge any pending wake; claim the gate immediately if signaled, or re-enter spinning.
             state = VolatileLoad(&recycler->m_workerState);
             for (;;)
             {
-                if (state & WORKER_STATE_SIGNALED)
+                _ASSERTE(WorkerAvailable(state) >= 1);
+                if (!(state & (WORKER_STATE_SIGNALED | WORKER_STATE_WOKEN)))
                 {
-                    size_t next = (state & ~(WORKER_STATE_WOKEN | WORKER_STATE_SIGNALED)) + WORKER_ONE_ACTIVE;
-                    if (recycler->TryUpdateWorkerState(next, state))
+                    recycler->AdjustWorkerState(WORKER_ONE_SPINNER);
+                    break;
+                }
+
+                bool claim = (state & WORKER_STATE_SIGNALED) != 0;
+                size_t next = (state & ~(WORKER_STATE_WOKEN | WORKER_STATE_SIGNALED)) +
+                    (claim ? WORKER_ONE_ACTIVE : WORKER_ONE_SPINNER);
+                if (recycler->TryUpdateWorkerState(next, state))
+                {
+                    if (claim)
                     {
                         goto released;
                     }
-                }
-                else if (state & WORKER_STATE_WOKEN)
-                {
-                    size_t next = (state & ~WORKER_STATE_WOKEN) + WORKER_ONE_SPINNER;
-                    if (recycler->TryUpdateWorkerState(next, state))
-                    {
-                        break;
-                    }
-                }
-                else
-                {
-                    recycler->AdjustWorkerState(WORKER_ONE_SPINNER);
+
                     break;
                 }
             }
@@ -1780,28 +1763,24 @@ void SatoriRecycler::AskForHelpCore(bool wakeAll)
         int total = WorkerTotal(state);
         int active = WorkerActive(state);
         int spinning = WorkerSpinning(state);
-        int busy = WorkerBusy(state);
+        int available = WorkerAvailable(state);
 
         if (wakeAll)
         {
             next |= WORKER_STATE_WOKEN;
         }
-        else if (!(state & WORKER_STATE_SIGNALED))
+        else if (!(state & (WORKER_STATE_SIGNALED | WORKER_STATE_WOKEN)) && spinning == 0 && available > 0)
         {
-            // We are signaling the gate from 0 to 1. A spinning worker will see it; waking a sleeping one then
-            // would only make it spin and go back to sleep. A sleeping worker can exist only when total > busy + spinning.
-            if (spinning == 0 && total > busy && !(state & WORKER_STATE_WOKEN))
-            {
-                next |= WORKER_STATE_WOKEN;
-                wakeOne = true;
-            }
+            // We are signaling the gate from 0 to 1 with no spinners and no wake already in flight,
+            // so the available workers are waiting on m_workerGate.
+            next |= WORKER_STATE_WOKEN;
+            wakeOne = true;
         }
 
         // If all registered workers are active, create another one up to MaxWorkers.
-        // NB: unlike WorkerBusy, this checks only active workers, so the poller looks idle while it yields, and so does
-        //     a worker that runs the blocking stage. The poller helps again right after the yield, and the pause has the
-        //     workers that the concurrent phases before it needed.
-        if (active >= total)
+        // NB: unlike available == 0, this ignores busy-inactive workers: the poller looks idle while it yields,
+        //     and so does a worker running the blocking stage. Neither is a reason to spawn another worker.
+        if (active == total)
         {
             if (maxWorkers < 0)
             {
