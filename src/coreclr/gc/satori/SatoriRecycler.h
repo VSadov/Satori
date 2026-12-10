@@ -676,38 +676,38 @@ private:
 
     static_assert(sizeof(size_t) == 8, "Satori requires 64-bit size_t");
     static constexpr int WORKER_COUNT_BITS = 15;
-    static constexpr size_t WORKER_COUNT_MASK = (static_cast<size_t>(1) << WORKER_COUNT_BITS) - 1;
+    static constexpr size_t WORKER_COUNT_MASK = ((size_t)1 << WORKER_COUNT_BITS) - 1;
     static constexpr int WORKER_ACTIVE_SHIFT = 0;
     static constexpr int WORKER_SPINNING_SHIFT = WORKER_COUNT_BITS;
     static constexpr int WORKER_BUSY_INACTIVE_SHIFT = WORKER_COUNT_BITS * 2;
     static constexpr int WORKER_TOTAL_SHIFT = WORKER_COUNT_BITS * 3;
 
-    static constexpr size_t WORKER_ONE_ACTIVE = static_cast<size_t>(1) << WORKER_ACTIVE_SHIFT;
-    static constexpr size_t WORKER_ONE_SPINNER = static_cast<size_t>(1) << WORKER_SPINNING_SHIFT;
-    static constexpr size_t WORKER_ONE_BUSY_INACTIVE = static_cast<size_t>(1) << WORKER_BUSY_INACTIVE_SHIFT;
-    static constexpr size_t WORKER_ONE_TOTAL = static_cast<size_t>(1) << WORKER_TOTAL_SHIFT;
-    static constexpr size_t WORKER_STATE_SIGNALED = static_cast<size_t>(1) << (WORKER_COUNT_BITS * 4);
-    static constexpr size_t WORKER_STATE_WOKEN = static_cast<size_t>(1) << (WORKER_COUNT_BITS * 4 + 1);
-    static constexpr size_t WORKER_VALID_BITS = (static_cast<size_t>(1) << (WORKER_COUNT_BITS * 4 + 2)) - 1;
+    static constexpr size_t WORKER_ONE_ACTIVE = (size_t)1 << WORKER_ACTIVE_SHIFT;
+    static constexpr size_t WORKER_ONE_SPINNER = (size_t)1 << WORKER_SPINNING_SHIFT;
+    static constexpr size_t WORKER_ONE_BUSY_INACTIVE = (size_t)1 << WORKER_BUSY_INACTIVE_SHIFT;
+    static constexpr size_t WORKER_ONE_TOTAL = (size_t)1 << WORKER_TOTAL_SHIFT;
+    static constexpr size_t WORKER_STATE_SIGNALED = (size_t)1 << (WORKER_COUNT_BITS * 4);
+    static constexpr size_t WORKER_STATE_WOKEN = (size_t)1 << (WORKER_COUNT_BITS * 4 + 1);
+    static constexpr size_t WORKER_VALID_BITS = ((size_t)1 << (WORKER_COUNT_BITS * 4 + 2)) - 1;
 
     FORCEINLINE static int WorkerActive(size_t state)
     {
-        return static_cast<int>((state >> WORKER_ACTIVE_SHIFT) & WORKER_COUNT_MASK);
+        return (int)((state >> WORKER_ACTIVE_SHIFT) & WORKER_COUNT_MASK);
     }
 
     FORCEINLINE static int WorkerSpinning(size_t state)
     {
-        return static_cast<int>((state >> WORKER_SPINNING_SHIFT) & WORKER_COUNT_MASK);
+        return (int)((state >> WORKER_SPINNING_SHIFT) & WORKER_COUNT_MASK);
     }
 
     FORCEINLINE static int WorkerBusyInactive(size_t state)
     {
-        return static_cast<int>((state >> WORKER_BUSY_INACTIVE_SHIFT) & WORKER_COUNT_MASK);
+        return (int)((state >> WORKER_BUSY_INACTIVE_SHIFT) & WORKER_COUNT_MASK);
     }
 
     FORCEINLINE static int WorkerTotal(size_t state)
     {
-        return static_cast<int>((state >> WORKER_TOTAL_SHIFT) & WORKER_COUNT_MASK);
+        return (int)((state >> WORKER_TOTAL_SHIFT) & WORKER_COUNT_MASK);
     }
 
     FORCEINLINE static int WorkerBusy(size_t state)

@@ -362,7 +362,7 @@ void SatoriRecycler::ShutDown()
 /* static */
 void SatoriRecycler::WorkerThreadMainLoop(void* param)
 {
-    SatoriRecycler* recycler = static_cast<SatoriRecycler*>(param);
+    SatoriRecycler* recycler = (SatoriRecycler*)param;
 
     // AskForHelpCore counted this thread in total and busyInactive while spawning it.
     // Move into active so initial entry and turnaround after work share the same path.
@@ -1736,7 +1736,7 @@ int SatoriRecycler::MaxWorkers()
         }
     }
 
-    return min(workerCount, static_cast<int>(WORKER_COUNT_MASK));
+    return min(workerCount, (int)WORKER_COUNT_MASK);
 }
 
 void SatoriRecycler::MaybeAskForHelp()
@@ -1844,7 +1844,7 @@ void SatoriRecycler::AskForHelpCore(bool wakeAll)
     {
         if (!GCToEEInterface::CreateThread(WorkerThreadMainLoop, this, false, "Satori GC Worker Thread"))
         {
-            AdjustWorkerState(static_cast<size_t>(0) - (WORKER_ONE_TOTAL + WORKER_ONE_BUSY_INACTIVE));
+            AdjustWorkerState(0 - (WORKER_ONE_TOTAL + WORKER_ONE_BUSY_INACTIVE));
         }
     }
 }
