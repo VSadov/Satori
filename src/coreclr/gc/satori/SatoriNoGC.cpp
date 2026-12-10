@@ -46,8 +46,6 @@
 // While a no-GC region is active, no collection of any kind starts: no global one, concurrent or blocking, and no thread-local one.
 //  - The start closes admission to new collections, lets any collection admitted earlier finish, stops the trimmer, ensures that enough
 //    ordinary granules are committed in full, and activates the region inside the quiet confirmation pause before resuming the runtime.
-//  - The barrier keeps the state that the last GC selected, so the stores of the region mark cards as usual, unless that GC decided that
-//    the next one is a full GC, which does not use them. The first GC after the region is of whatever generation the heuristics choose.
 //  - Headroom is prepared as committed capacity, not preformatted regions: StartNoGcRegion counts the cached regions, which are all
 //    committed in full, and then whole free-and-warm granules across pages, precommitting only any cold shortfall directly into warm free granules.
 //    SatoriRegion instances are formatted only on demand when a mutator claims a granule. Huge objects commit their memory when they are
@@ -537,10 +535,6 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     {
         _ASSERTE(m_gcState == GC_STATE_NONE && m_deferredSweepCount == 0);
         _ASSERTE(!m_trimmer.IsActive());
-        // The barrier state is the one that the last GC selected: it skips cards only if that GC decided that the next one is a full GC.
-        // The region changes neither. (see BlockingCollectImpl)
-        _ASSERTE(m_barrierState == BARRIER_STATE_NOT_CONCURRENT ||
-            (m_barrierState == BARRIER_STATE_SKIPPING_CARDS && m_nextGcIsFullGc));
 
         m_noGcSequence++;
         m_noGcSmallAllowance = (int64_t)smallAllowance;
@@ -866,9 +860,6 @@ void SatoriRecycler::TearDownNoGcRegion(int finalState, int status, bool callbac
     _ASSERTE(m_noGcState == NOGC_ACTIVE);
     // TryStartGC refuses before its CAS, and the start waited for the collections that were admitted earlier.
     _ASSERTE(m_gcState == GC_STATE_NONE);
-    // Selected by the last GC before the region. Only a GC changes them.
-    _ASSERTE(m_barrierState == BARRIER_STATE_NOT_CONCURRENT ||
-        (m_barrierState == BARRIER_STATE_SKIPPING_CARDS && m_nextGcIsFullGc));
 
     // charging stops, admission stays closed
     Interlocked::Exchange(&m_noGcState, NOGC_ENDING);

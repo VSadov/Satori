@@ -19,8 +19,18 @@ public class NoGCRegionScenarios
 {
     private const int MB = 1024 * 1024;
 
-    // Set by the projects that run the scenarios in other GC configurations. They skip the slowest scenario and run the timed ones shorter.
-    private static readonly bool s_quick = Environment.GetEnvironmentVariable("NoGCRegionScenarios_Quick") == "1";
+    // Fast: deterministic scenarios for Pri-0.
+    // Stress: timed race, stress, and idle-trimmer scenarios at full duration (Pri-1).
+    // Quick: deterministic scenarios plus shorter timed scenarios for GC-mode variants (Pri-1).
+    // All (default when unset): every scenario at full duration.
+    private static readonly RunMode s_mode = Environment.GetEnvironmentVariable("NoGCRegionScenarios_Mode") switch
+    {
+        "Fast" => RunMode.Fast,
+        "Quick" => RunMode.Quick,
+        "Stress" => RunMode.Stress,
+        _ => RunMode.All,
+    };
+    private static readonly bool s_quick = s_mode == RunMode.Quick;
     private static readonly bool s_satori = GC.GetConfigurationVariables().TryGetValue("SatoriGC", out object satori) && satori is true;
 
     [ThreadStatic]
@@ -54,37 +64,45 @@ public class NoGCRegionScenarios
             return 100;
         }
 
-        var scenarios = new List<(string Name, Action Run)>
+        var scenarios = new List<(string Name, Action Run)>();
+        if (s_mode != RunMode.Stress)
         {
-            (nameof(NoCollectionsWithinAllowance), NoCollectionsWithinAllowance),
-            (nameof(PrecommittedHeadroomWarmLoopAndAcquisition), PrecommittedHeadroomWarmLoopAndAcquisition),
-            (nameof(TwoPauseEntryAcceptanceChecks), TwoPauseEntryAcceptanceChecks),
-            (nameof(HugeObjectWithinAllowance), HugeObjectWithinAllowance),
-            (nameof(SmallAllowanceExceeded), SmallAllowanceExceeded),
-            (nameof(LargeAllowanceExceeded), LargeAllowanceExceeded),
-            (nameof(SmallContextRefillAndRetirementWithinAllowance), SmallContextRefillAndRetirementWithinAllowance),
-            (nameof(ConcurrentOverrunDetectedOnEnd), ConcurrentOverrunDetectedOnEnd),
-            (nameof(UnusedRefillsOfOtherThreadsWithinAllowance), UnusedRefillsOfOtherThreadsWithinAllowance),
-            (nameof(ReserveCoversOmittedLohSplitUnderConcurrentChurn), ReserveCoversOmittedLohSplitUnderConcurrentChurn),
-            (nameof(LohEqualTotalSize), LohEqualTotalSize),
-            (nameof(ForcedCollectEndsRegion), ForcedCollectEndsRegion),
-            (nameof(OptimizedCollectKeepsRegion), OptimizedCollectKeepsRegion),
-            (nameof(LatencyModesRoundTripAcrossRegion), LatencyModesRoundTripAcrossRegion),
-            (nameof(ManyThreadsShareReserve), ManyThreadsShareReserve),
-            (nameof(NestedStartAbandonsCallback), NestedStartAbandonsCallback),
-            (nameof(CollectionAfterRegionKeepsGeneration), CollectionAfterRegionKeepsGeneration),
-            (nameof(YoungRefsIntoOldSurvive), YoungRefsIntoOldSurvive),
-            (nameof(FinalizerOverflowEndsRegion), FinalizerOverflowEndsRegion),
-            (nameof(ErrorPathsHonorSingleRetryAndRecover), ErrorPathsHonorSingleRetryAndRecover),
-            (nameof(OomAfterClearingSmallContextKeepsAllocatorConsistent), OomAfterClearingSmallContextKeepsAllocatorConsistent),
-            (nameof(StartRacesCollections), StartRacesCollections),
-            (nameof(StartRacesAllocationAndTrimmer), StartRacesAllocationAndTrimmer),
-            (nameof(ConcurrentStress), ConcurrentStress),
-        };
+            scenarios.Add((nameof(NoCollectionsWithinAllowance), NoCollectionsWithinAllowance));
+            scenarios.Add((nameof(PrecommittedHeadroomWarmLoopAndAcquisition), PrecommittedHeadroomWarmLoopAndAcquisition));
+            scenarios.Add((nameof(TwoPauseEntryAcceptanceChecks), TwoPauseEntryAcceptanceChecks));
+            scenarios.Add((nameof(HugeObjectWithinAllowance), HugeObjectWithinAllowance));
+            scenarios.Add((nameof(SmallAllowanceExceeded), SmallAllowanceExceeded));
+            scenarios.Add((nameof(LargeAllowanceExceeded), LargeAllowanceExceeded));
+            scenarios.Add((nameof(SmallContextRefillAndRetirementWithinAllowance), SmallContextRefillAndRetirementWithinAllowance));
+            scenarios.Add((nameof(ConcurrentOverrunDetectedOnEnd), ConcurrentOverrunDetectedOnEnd));
+            scenarios.Add((nameof(UnusedRefillsOfOtherThreadsWithinAllowance), UnusedRefillsOfOtherThreadsWithinAllowance));
+            scenarios.Add((nameof(ReserveCoversOmittedLohSplitUnderConcurrentChurn), ReserveCoversOmittedLohSplitUnderConcurrentChurn));
+            scenarios.Add((nameof(LohEqualTotalSize), LohEqualTotalSize));
+            scenarios.Add((nameof(ForcedCollectEndsRegion), ForcedCollectEndsRegion));
+            scenarios.Add((nameof(OptimizedCollectKeepsRegion), OptimizedCollectKeepsRegion));
+            scenarios.Add((nameof(LatencyModesRoundTripAcrossRegion), LatencyModesRoundTripAcrossRegion));
+            scenarios.Add((nameof(ManyThreadsShareReserve), ManyThreadsShareReserve));
+            scenarios.Add((nameof(NestedStartAbandonsCallback), NestedStartAbandonsCallback));
+            scenarios.Add((nameof(CollectionAfterRegionKeepsGeneration), CollectionAfterRegionKeepsGeneration));
+            scenarios.Add((nameof(YoungRefsIntoOldSurvive), YoungRefsIntoOldSurvive));
+            scenarios.Add((nameof(FinalizerOverflowEndsRegion), FinalizerOverflowEndsRegion));
+            scenarios.Add((nameof(ErrorPathsHonorSingleRetryAndRecover), ErrorPathsHonorSingleRetryAndRecover));
+            scenarios.Add((nameof(OomAfterClearingSmallContextKeepsAllocatorConsistent), OomAfterClearingSmallContextKeepsAllocatorConsistent));
+        }
+        else
+        {
+            scenarios.Add((nameof(YoungRefsIntoOldSurvive), YoungRefsIntoOldSurvive));
+        }
 
-        if (!s_quick)
+        if (s_mode != RunMode.Fast)
         {
-            scenarios.Add((nameof(RegionSurvivesIdleTrimmer), RegionSurvivesIdleTrimmer));
+            scenarios.Add((nameof(StartRacesCollections), StartRacesCollections));
+            scenarios.Add((nameof(StartRacesAllocationAndTrimmer), StartRacesAllocationAndTrimmer));
+            scenarios.Add((nameof(ConcurrentStress), ConcurrentStress));
+            if (!s_quick)
+            {
+                scenarios.Add((nameof(RegionSurvivesIdleTrimmer), RegionSurvivesIdleTrimmer));
+            }
         }
 
         foreach ((string name, Action run) in scenarios)
@@ -657,8 +675,7 @@ public class NoGCRegionScenarios
         Assert.True(p != null && p.Id == id && p.Check == Payload.Checksum(id), $"{where}: expected the payload {id}");
     }
 
-    // The barrier marks cards during a region, so the gen1 collections after it find the references from old objects
-    // to the ones that the region allocates.
+    // Gen1 collections after a region find references from old objects to objects allocated in the region.
     private static void YoungRefsIntoOldSurvive()
     {
         const int Slots = 1 << 20;
@@ -724,11 +741,21 @@ public class NoGCRegionScenarios
         GC.EndNoGCRegion();
 
         GC.Collect(1);
-        Stopwatch sw = Stopwatch.StartNew();
         var rnd = new Random(11);
-        while (sw.ElapsedMilliseconds < (s_quick ? 1000 : 3000))
+        if (s_mode == RunMode.Fast)
         {
-            Churn(4L * MB, rnd);
+            for (int i = 0; i < 8; i++)
+            {
+                Churn(4L * MB, rnd);
+            }
+        }
+        else
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < (s_quick ? 1000 : 3000))
+            {
+                Churn(4L * MB, rnd);
+            }
         }
 
         for (int i = 0; i < 3; i++)
@@ -2069,4 +2096,12 @@ public class NoGCRegionScenarios
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
+
+    private enum RunMode
+    {
+        All,
+        Fast,
+        Quick,
+        Stress,
+    }
 }
