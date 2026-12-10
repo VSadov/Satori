@@ -606,12 +606,12 @@ void SatoriGC::DiagWalkObject2(Object* obj, walk_fn2 fn, void* context)
     }
 
     bool keepWalking = true;
-    static_cast<SatoriObject*>(obj)->ForEachObjectRef(
+    ((SatoriObject*)obj)->ForEachObjectRef(
         [&](SatoriObject** ref)
         {
             if (keepWalking && *ref != nullptr)
             {
-                keepWalking = fn(obj, reinterpret_cast<uint8_t**>(ref), context);
+                keepWalking = fn(obj, (uint8_t**)ref, context);
             }
         },
         /* includeCollectibleAllocator */ true
@@ -687,7 +687,7 @@ void SatoriGC::DiagScanFinalizeQueue(fq_scan_fn fn, ScanContext* context)
     m_heap->FinalizationQueue()->ForEachObjectRef(
         [&](SatoriObject** ref)
         {
-            fn(reinterpret_cast<Object**>(ref), context, 0);
+            fn((Object**)ref, context, 0);
         }
     );
 }
