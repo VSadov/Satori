@@ -454,11 +454,17 @@ size_t SatoriPage::CountWarmFreeGranules(size_t limit)
     return min(count, limit);
 }
 
-size_t SatoriPage::TryClaimColdGranule()
+size_t SatoriPage::TryClaimColdGranule(bool& budgetExpired, int64_t deadline)
 {
     size_t wordCount = GranuleCount() / 64;
     for (size_t word = FirstGranule() / 64; word < wordCount; word++)
     {
+        if (SatoriHasPrecommitDeadlineExpired(deadline))
+        {
+            budgetExpired = true;
+            return SIZE_MAX;
+        }
+
         size_t freeBits = VolatileLoad(&m_freeBitmap[word]);
         while (true)
         {
@@ -485,11 +491,11 @@ size_t SatoriPage::TryClaimColdGranule()
     return SIZE_MAX;
 }
 
-bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory)
+bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired, int64_t deadline)
 {
     while (true)
     {
-        size_t granule = TryClaimColdGranule();
+        size_t granule = TryClaimColdGranule(budgetExpired, deadline);
         if (granule == SIZE_MAX)
         {
             return false;
@@ -504,10 +510,10 @@ bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory)
             continue;
         }
 
-        if (!TryCommitCardSlices(granule, 1))
+        if (!TryCommitCardSlices(granule, 1, deadline, &budgetExpired))
         {
             PublishFreeGranules(granule, 1);
-            outOfMemory = true;
+            outOfMemory = !budgetExpired;
             return false;
         }
 
@@ -526,6 +532,14 @@ bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory)
 
         size_t committedEnd = granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS);
         size_t toCommit = Satori::REGION_SIZE_GRANULARITY - (committedUnits << Satori::WATERMARK_UNIT_BITS);
+        if (SatoriHasPrecommitDeadlineExpired(deadline, /* beforeOsCommit */ true))
+        {
+            // Keep any card slice committed above, return the granule still cold, and stop without reporting OOM.
+            PublishFreeGranules(granule, 1);
+            budgetExpired = true;
+            return false;
+        }
+
         if (!GCToOSInterface::VirtualCommit((void*)committedEnd, toCommit))
         {
             // Any card slice committed above is already accounted for in IncBytesCommitted and m_commitWatermarks[granule].
@@ -762,7 +776,7 @@ size_t SatoriPage::CardTableCommittedBytes()
 // With OS pages larger than a slice, the OS pages that cover the slices are committed (they may be committed already, for the
 // neighbors that share them), and only the slices of our granules are written.
 // Returns false if a commit failed. The slices that were committed stay so, and their bits say it.
-bool SatoriPage::TryCommitCardSlices(size_t first, size_t count)
+bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadline, bool* budgetExpired)
 {
     size_t osPage = GCToOSInterface::GetPageSize();
     size_t granule = first;
@@ -784,6 +798,13 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count)
         size_t sliceEnd = Start() + runEnd * Satori::CARD_SLICE_SIZE;
         size_t commitStart = ALIGN_DOWN(sliceStart, osPage);
         size_t commitEnd = ALIGN_UP(sliceEnd, osPage);
+        if (SatoriHasPrecommitDeadlineExpired(deadline, /* beforeOsCommit */ true))
+        {
+            _ASSERTE(budgetExpired != nullptr);
+            *budgetExpired = true;
+            return false;
+        }
+
         if (!GCToOSInterface::VirtualCommit((void*)commitStart, commitEnd - commitStart))
         {
             return false;

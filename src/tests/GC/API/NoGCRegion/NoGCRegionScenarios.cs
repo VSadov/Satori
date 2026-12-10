@@ -1498,28 +1498,34 @@ public class NoGCRegionScenarios
         public const int SignalAfterOutsidePrep = 5;
         public const int OutsidePrepReached = 6;
         public const int ResumeToPause2 = 7;
+        public const int Pause1SearchBudget = 8;
+        public const int Pause1OsCommitBudget = 9;
 
-        public const int QuietPrepPauses = 8;
-        public const int ActivatedInPause = 9;
-        public const int ColdCommitsPause1 = 10;
-        public const int ColdCommitsOutsidePause = 11;
-        public const int ColdCommitsPause2 = 12;
-        public const int PageAddsSucceeded = 13;
-        public const int PageAddsFailed = 14;
-        public const int FallbackFullGcs = 15;
-        public const int TargetGranules = 16;
-        public const int CachedAtFirstCount = 17;
-        public const int UsableAfterOutsidePrep = 18;
-        public const int UsableAtPause2Start = 19;
-        public const int UsableAtActivation = 20;
-        public const int Pause2ElapsedUs = 21;
-        public const int TrimmerWorkDuringActive = 22;
-        public const int Length = 23;
+        public const int QuietPrepPauses = 10;
+        public const int ActivatedInPause = 11;
+        public const int ColdCommitsPause1 = 12;
+        public const int ColdCommitsOutsidePause = 13;
+        public const int ColdCommitsPause2 = 14;
+        public const int PageAddsSucceeded = 15;
+        public const int PageAddsFailed = 16;
+        public const int FallbackFullGcs = 17;
+        public const int TargetGranules = 18;
+        public const int CachedAtFirstCount = 19;
+        public const int UsableAfterOutsidePrep = 20;
+        public const int UsableAtPause2Start = 21;
+        public const int UsableAtActivation = 22;
+        public const int Pause2ElapsedUs = 23;
+        public const int TrimmerWorkDuringActive = 24;
+        public const int Pause1SearchChecks = 25;
+        public const int Pause1OsCommitsStarted = 26;
+        public const int Pause1VerifyProblems = 27;
+        public const int CanDecommitCards = 28;
+        public const int Length = 29;
     }
 
     private static void ResetTestStateInputs(long[] state)
     {
-        for (int i = 0; i <= TestStateSlot.ResumeToPause2; i++)
+        for (int i = 0; i <= TestStateSlot.Pause1OsCommitBudget; i++)
         {
             Volatile.Write(ref state[i], 0);
         }
@@ -1594,11 +1600,65 @@ public class NoGCRegionScenarios
             return;
         }
 
-        // Warm up 16 MB total / 8 MB LOH so Check #1 starts warm.
-        ResetTestStateInputs(state);
-        state[TestStateSlot.Pause1StepBudget] = 32;
-        Assert.True(GC.TryStartNoGCRegion(16L * MB, 8L * MB));
-        GC.EndNoGCRegion();
+        // 0. Checked initial finalization-queue resize: stage 10 warm free granules (five 2-granule arrays, bypassing the 1-granule cache)
+        //    before the process's first NoGC entry so EnsureDefaultSize() steals one warm granule before CountUsableGranules
+        //    rather than inside activateNoGc after headroom was already counted.
+        CollectCold();
+        StageReclaimableLargeArraysOnThread(5, 4060 * 1024);
+        Volatile.Write(ref s_reclaimableGarbage, null);
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(K32GetProcessMemoryInfo(GetCurrentProcess(), out PROCESS_MEMORY_COUNTERS_EX pmc0, (uint)Marshal.SizeOf<PROCESS_MEMORY_COUNTERS_EX>()));
+            nuint baseCommit0 = pmc0.PrivateUsage;
+            IntPtr job0 = CreateJobObjectW(IntPtr.Zero, null);
+            Assert.NotEqual(IntPtr.Zero, job0);
+            try
+            {
+                // Cap commit below EnsureDefaultSize()'s 128 KiB cold allocation so it falls back to TryClaimWarmRegion and steals 1 of the 10 warm granules.
+                // With FailColdCommits + FailPageAdds blocking top-up, Start must see 9 < 10 and refuse to activate short.
+                SetJobProcessCommitLimit(job0, baseCommit0 + 16 * 1024);
+                Assert.True(AssignProcessToJobObject(job0, GetCurrentProcess()),
+                    $"AssignProcessToJobObject failed with Win32 error {Marshal.GetLastWin32Error()}");
+
+                ResetTestStateInputs(state);
+                state[TestStateSlot.Pause1StepBudget] = 32;
+                state[TestStateSlot.FailColdCommits] = 16;
+                state[TestStateSlot.FailPageAdds] = 16;
+                Assert.False(GC.TryStartNoGCRegion(16L * MB, 8L * MB, disallowFullBlockingGC: true));
+                Assert.Equal(0, state[TestStateSlot.ActivatedInPause]);
+                Assert.Equal(0, state[TestStateSlot.Pause1VerifyProblems]);
+
+                // Lift the commit cap: the 9 remaining warm granules now top up by exactly 1 cold granule in Pause 1.
+                SetJobProcessCommitLimit(job0, baseCommit0 + (nuint)(2048L * MB));
+
+                ResetTestStateInputs(state);
+                state[TestStateSlot.Pause1StepBudget] = 32;
+                Assert.True(GC.TryStartNoGCRegion(16L * MB, 8L * MB, disallowFullBlockingGC: true));
+                GC.EndNoGCRegion();
+                Assert.Equal(1, state[TestStateSlot.QuietPrepPauses]);
+                Assert.Equal(1, state[TestStateSlot.ActivatedInPause]);
+                Assert.Equal(1, state[TestStateSlot.ColdCommitsPause1]);
+                Assert.Equal(0, state[TestStateSlot.Pause1VerifyProblems]);
+                Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+            }
+            finally
+            {
+                CloseHandle(job0);
+            }
+        }
+        else
+        {
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1StepBudget] = 32;
+            Assert.True(GC.TryStartNoGCRegion(16L * MB, 8L * MB));
+            GC.EndNoGCRegion();
+            Assert.Equal(1, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(1, state[TestStateSlot.ActivatedInPause]);
+            Assert.Equal(0, state[TestStateSlot.Pause1VerifyProblems]);
+            Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+        }
 
         // 1. Acknowledged warm entry: 1 preparation pause and 0 cold commits.
         ResetTestStateInputs(state);
@@ -1678,6 +1738,60 @@ public class NoGCRegionScenarios
             Assert.Equal(state[TestStateSlot.TargetGranules], state[TestStateSlot.ColdCommitsPause1]);
             Assert.Equal(0, state[TestStateSlot.ColdCommitsOutsidePause]);
             Assert.Equal(0, state[TestStateSlot.ColdCommitsPause2]);
+            Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+
+            // 3b. Pause 1 deadline expiry during cold-granule search (after bitmap word 0 has no cold free granules):
+            //     stops searching without starting any OS commit or reporting OOM, then finishes untimed in EE-running prep + Pause 2.
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1StepBudget] = 128;
+            Assert.True(GC.TryStartNoGCRegion(128L * MB, 64L * MB));
+            GC.EndNoGCRegion();
+
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1SearchBudget] = 2; // allow bitmap word 0 (all warm), expire on word 1
+            Assert.True(GC.TryStartNoGCRegion(140L * MB, 64L * MB));
+            GC.EndNoGCRegion();
+            Assert.Equal(2, state[TestStateSlot.Pause1SearchChecks]);
+            Assert.Equal(0, state[TestStateSlot.Pause1OsCommitsStarted]);
+            Assert.Equal(0, state[TestStateSlot.ColdCommitsPause1]);
+            Assert.Equal(0, state[TestStateSlot.Pause1VerifyProblems]);
+            Assert.Equal(0, state[TestStateSlot.FallbackFullGcs]);
+            Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(2, state[TestStateSlot.ActivatedInPause]);
+            Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+
+            // 3c. Pause 1 deadline expiry right before each OS commit on a cold granule above PinnedCardSliceGranules:
+            //     first before the card-slice commit, then after the card-slice commit and before the payload commit
+            //     (retaining the committed card slice, returning the granule still cold, and stopping without OOM).
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1OsCommitBudget] = 1; // expire immediately before 1st OS commit (card slice)
+            Assert.True(GC.TryStartNoGCRegion(148L * MB, 64L * MB));
+            GC.EndNoGCRegion();
+            Assert.Equal(0, state[TestStateSlot.Pause1OsCommitsStarted]);
+            Assert.Equal(0, state[TestStateSlot.ColdCommitsPause1]);
+            Assert.Equal(0, state[TestStateSlot.Pause1VerifyProblems]);
+            Assert.Equal(0, state[TestStateSlot.FallbackFullGcs]);
+            Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(2, state[TestStateSlot.ActivatedInPause]);
+            Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
+
+            ResetTestStateInputs(state);
+            state[TestStateSlot.Pause1OsCommitBudget] = 2; // allow 1st OS commit (card slice), expire before 2nd (payload)
+            Assert.True(GC.TryStartNoGCRegion(156L * MB, 64L * MB));
+            GC.EndNoGCRegion();
+            Assert.Equal(1, state[TestStateSlot.Pause1OsCommitsStarted]);
+            if (state[TestStateSlot.CanDecommitCards] != 0)
+            {
+                Assert.Equal(0, state[TestStateSlot.ColdCommitsPause1]);
+            }
+            else
+            {
+                Assert.Equal(1, state[TestStateSlot.ColdCommitsPause1]);
+            }
+            Assert.Equal(0, state[TestStateSlot.Pause1VerifyProblems]);
+            Assert.Equal(0, state[TestStateSlot.FallbackFullGcs]);
+            Assert.Equal(2, state[TestStateSlot.QuietPrepPauses]);
+            Assert.Equal(2, state[TestStateSlot.ActivatedInPause]);
             Assert.True(state[TestStateSlot.UsableAtActivation] >= state[TestStateSlot.TargetGranules]);
 
             // 4. Larger deficit: partial Pause 1 commit within soft budget, remainder prepared once while EE runs, activated in Pause 2.

@@ -106,6 +106,8 @@ struct SatoriNoGcTestState
     int64_t SignalAfterOutsidePrep;
     int64_t OutsidePrepReached;
     int64_t ResumeToPause2;
+    int64_t Pause1SearchBudget;
+    int64_t Pause1OsCommitBudget;
 
     int64_t QuietPrepPauses;
     int64_t ActivatedInPause;
@@ -122,10 +124,15 @@ struct SatoriNoGcTestState
     int64_t UsableAtActivation;
     int64_t Pause2ElapsedUs;
     int64_t TrimmerWorkDuringActive;
+    int64_t Pause1SearchChecks;
+    int64_t Pause1OsCommitsStarted;
+    int64_t Pause1VerifyProblems;
+    int64_t CanDecommitCards;
 };
 
 static SatoriNoGcTestState* s_noGcTestState = nullptr;
 static int s_noGcTestEnabled = -1;
+static bool s_deterministicPause1Active = false;
 
 static bool IsNoGcTestHookEnabled()
 {
@@ -136,6 +143,54 @@ static bool IsNoGcTestHookEnabled()
     }
 
     return s_noGcTestEnabled == 1;
+}
+
+bool SatoriIsNoGcPrecommitExpired(int64_t deadline, bool beforeOsCommit)
+{
+    _ASSERTE(deadline != 0);
+    if (s_deterministicPause1Active && s_noGcTestState != nullptr)
+    {
+        if (beforeOsCommit)
+        {
+            if (s_noGcTestState->Pause1OsCommitBudget > 0)
+            {
+                if (s_noGcTestState->Pause1OsCommitBudget == 1)
+                {
+                    return true;
+                }
+
+                s_noGcTestState->Pause1OsCommitBudget--;
+            }
+
+            s_noGcTestState->Pause1OsCommitsStarted++;
+            return false;
+        }
+
+        s_noGcTestState->Pause1SearchChecks++;
+        if (s_noGcTestState->Pause1SearchBudget > 0)
+        {
+            if (s_noGcTestState->Pause1SearchBudget == 1)
+            {
+                return true;
+            }
+
+            s_noGcTestState->Pause1SearchBudget--;
+        }
+
+        return false;
+    }
+
+    if (SatoriUtil::GetTimeStamp() - deadline >= 0)
+    {
+        return true;
+    }
+
+    if (beforeOsCommit && s_noGcTestState != nullptr)
+    {
+        s_noGcTestState->Pause1OsCommitsStarted++;
+    }
+
+    return false;
 }
 
 void SatoriNoteTrimmerActivePass(bool isNoGcActive)
@@ -181,8 +236,9 @@ size_t SatoriAllocator::CountUsableGranules(size_t target)
 }
 
 // Commits one cold granule from an existing page and publishes it warm and free, without formatting a region,
-// waiting on m_pageAddLock, or growing the heap.
-bool SatoriAllocator::TryPrecommitColdGranule(size_t& pageHint, bool& outOfMemory)
+// waiting on m_pageAddLock, or growing the heap. When `deadline != 0`, stops searching or before starting an OS commit
+// once `deadline` expires without reporting `outOfMemory`.
+bool SatoriAllocator::TryPrecommitColdGranule(size_t& pageHint, bool& outOfMemory, int64_t deadline)
 {
     outOfMemory = false;
 #if _DEBUG
@@ -195,20 +251,23 @@ bool SatoriAllocator::TryPrecommitColdGranule(size_t& pageHint, bool& outOfMemor
 #endif
 
     bool committed = false;
+    bool budgetExpired = false;
     m_heap->ForEachPageFrom(pageHint,
         [&](SatoriPage* page)
         {
-            if (page->TryPrecommitColdGranule(outOfMemory))
+            if (page->TryPrecommitColdGranule(outOfMemory, budgetExpired, deadline))
             {
                 pageHint = ((size_t)page >> Satori::PAGE_BITS) - 1;
                 committed = true;
                 return true;
             }
 
-            return outOfMemory;
-        }
+            return outOfMemory || budgetExpired;
+        },
+        deadline
     );
 
+    _ASSERTE(!(outOfMemory && budgetExpired));
     return committed;
 }
 
@@ -429,6 +488,10 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         testState->UsableAtPause2Start = 0;
         testState->UsableAtActivation = 0;
         testState->Pause2ElapsedUs = 0;
+        testState->Pause1SearchChecks = 0;
+        testState->Pause1OsCommitsStarted = 0;
+        testState->Pause1VerifyProblems = 0;
+        testState->CanDecommitCards = SatoriUtil::CanDecommitCardSlices() ? 1 : 0;
     }
 #endif
     if (m_noGcState == NOGC_ACTIVE)
@@ -478,22 +541,8 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     {
         _ASSERTE(m_gcState == GC_STATE_NONE && m_deferredSweepCount == 0);
         _ASSERTE(!m_trimmer.IsActive());
-        _ASSERTE(allocator->CountUsableGranules(regions) >= regions);
-#if _DEBUG
-        if (testState != nullptr)
-        {
-            testState->UsableAtActivation = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
-            testState->ActivatedInPause = pauseOrdinal;
-        }
-#else
-        (void)pauseOrdinal;
-#endif
 
         SkipCardsUntilFullGc();
-#if _DEBUG
-        // Checked builds start the finalization queue small to exercise overflow, which forces a full GC and ends a region.
-        m_heap->FinalizationQueue()->EnsureDefaultSize();
-#endif
         m_noGcSequence++;
         m_noGcSmallAllowance = (int64_t)smallAllowance;
         m_noGcLargeAllowance = (int64_t)largeAllowance;
@@ -504,6 +553,17 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         m_noGcSmallSlack = (int64_t)ALIGN_DOWN(smallSlack, Satori::OBJECT_ALIGNMENT);
         m_noGcCallback = nullptr;
         m_noGcEndStatus = end_no_gc_success;
+
+        _ASSERTE(allocator->CountUsableGranules(regions) >= regions);
+#if _DEBUG
+        if (testState != nullptr)
+        {
+            testState->UsableAtActivation = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
+            testState->ActivatedInPause = pauseOrdinal;
+        }
+#else
+        (void)pauseOrdinal;
+#endif
 
         Interlocked::Exchange(&m_noGcState, NOGC_ACTIVE);
     };
@@ -569,16 +629,24 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         // nothing can re-enable the trimmer until this attempt activates or unwinds.
         m_trimmer.SetStopSuggested();
         int64_t deadline = pauseStart + m_timeStampTicksPerMilli;
+        if (deadline == 0)
+        {
+            deadline = 1;
+        }
+
         bool activated = false;
         bool trimmerStopped = false;
 #if _DEBUG
         int64_t stepsLeft = testState != nullptr ? testState->Pause1StepBudget : 0;
         bool useStepBudget = stepsLeft > 0;
-        if (useStepBudget)
+        bool useDeterministicPause1 = testState != nullptr &&
+            (useStepBudget || testState->Pause1SearchBudget > 0 || testState->Pause1OsCommitBudget > 0);
+        s_deterministicPause1Active = useDeterministicPause1;
+        if (useDeterministicPause1)
         {
             m_trimmer.WaitForStop(/* cooperative */ false);
             trimmerStopped = true;
-            while (testState->SimulatedTrimmerAckPolls > 0)
+            while (useStepBudget && testState->SimulatedTrimmerAckPolls > 0)
             {
                 if (stepsLeft <= 0)
                 {
@@ -598,6 +666,11 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
 
         if (trimmerStopped)
         {
+#if _DEBUG
+            // Checked builds start the finalization queue small to exercise overflow, which forces a full GC and ends a region.
+            // Resize before counting headroom so any warm granule consumed by queue growth is accounted for by the top-up.
+            m_heap->FinalizationQueue()->EnsureDefaultSize();
+#endif
             size_t usable = allocator->CountUsableGranules(regions);
 #if _DEBUG
             if (useStepBudget && stepsLeft > 0)
@@ -620,13 +693,18 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
                     stepsLeft--;
                     return true;
                 }
+
+                if (useDeterministicPause1)
+                {
+                    return true;
+                }
 #endif
                 return SatoriUtil::GetTimeStamp() - deadline < 0;
             };
 
             while (usable < regions && canStartPause1Commit())
             {
-                if (!allocator->TryPrecommitColdGranule(pageHint, outOfMemory))
+                if (!allocator->TryPrecommitColdGranule(pageHint, outOfMemory, deadline))
                 {
                     break;
                 }
@@ -640,12 +718,23 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
 #endif
             }
 
+#if _DEBUG
+            if (testState != nullptr)
+            {
+                testState->Pause1VerifyProblems += (int64_t)m_heap->VerifyGranules(/* report */ true);
+                _ASSERTE(testState->Pause1VerifyProblems == 0);
+            }
+#endif
+
             if (usable >= regions)
             {
                 activateNoGc(1);
                 activated = true;
             }
         }
+#if _DEBUG
+        s_deterministicPause1Active = false;
+#endif
 
         GCToEEInterface::RestartEE(/* bFinishedGC */ false);
         if (activated)
@@ -701,6 +790,7 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
 
 #if _DEBUG
         int64_t pause2Start = SatoriUtil::GetTimeStamp();
+        m_heap->FinalizationQueue()->EnsureDefaultSize();
         if (testState != nullptr)
         {
             testState->QuietPrepPauses++;

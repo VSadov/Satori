@@ -75,7 +75,7 @@ public:
     // For a no-GC region: counts distinct ordinary granules that are already committed in full (the regions in the cache first,
     // then free-and-warm granules, up to `target`), and precommits cold granules without formatting regions.
     size_t CountUsableGranules(size_t target);
-    bool TryPrecommitColdGranule(size_t& pageHint, bool& outOfMemory);
+    bool TryPrecommitColdGranule(size_t& pageHint, bool& outOfMemory, int64_t deadline = 0);
     void PrepareNoGcGranules(size_t deficit);
 
     size_t GetTotalAllocatedBytes();

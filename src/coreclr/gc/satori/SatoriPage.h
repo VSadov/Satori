@@ -79,8 +79,9 @@ public:
     // Counts free granules that are committed in full, up to `limit`.
     size_t CountWarmFreeGranules(size_t limit);
     // Claims one cold free granule, backs its card slice, commits any uncommitted tail without formatting a region,
-    // and publishes it back as warm and free. Returns false if no cold free granule exists or on commit failure (`outOfMemory`).
-    bool TryPrecommitColdGranule(bool& outOfMemory);
+    // and publishes it back as warm and free. When `deadline != 0`, stops searching or before starting an OS commit once
+    // `deadline` expires (`budgetExpired = true`, `outOfMemory = false`).
+    bool TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired, int64_t deadline = 0);
     // Claims a run of free granules, the lowest (or the highest) one that fits. Returns its first granule or SIZE_MAX.
     // The threads that claim runs must not run this on the same page at the same time, but other threads
     // may claim single granules meanwhile. If one takes a granule from the run, the claim is rolled back and tried again.
@@ -284,14 +285,14 @@ public:
     void ForEachRegion(F lambda);
 
 private:
-    size_t TryClaimColdGranule();
+    size_t TryClaimColdGranule(bool& budgetExpired, int64_t deadline = 0);
     size_t FindRun(size_t count, bool fromTop, bool warmOnly);
     size_t FreeWord(size_t word, bool warmOnly);
     bool TryClearRun(size_t first, size_t count);
     void ForgetSeenFree(size_t first, size_t count);
     bool IsTrimCandidate(size_t granule, bool onlyIfSeenFree);
     size_t PinnedCardSliceGranules();
-    bool TryCommitCardSlices(size_t first, size_t count);
+    bool TryCommitCardSlices(size_t first, size_t count, int64_t deadline = 0, bool* budgetExpired = nullptr);
     void DecommitCardSlices(size_t first, size_t count);
     volatile int32_t* UnownedHeaderReaders();
 
