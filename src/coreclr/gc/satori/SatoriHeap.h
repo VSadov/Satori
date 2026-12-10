@@ -40,20 +40,29 @@ class SatoriPage;
 class SatoriRegion;
 class SatoriObject;
 
+// Where a timed precommit looks at its deadline: while it searches for a cold granule, and right before each of its OS commits.
+enum class SatoriPrecommitPoint
+{
+    Search = 1,
+    CardSliceCommit = 2,
+    PayloadCommit = 3,
+};
+
 #if _DEBUG
-bool SatoriIsNoGcPrecommitExpired(int64_t deadline, bool beforeOsCommit);
+bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point);
+bool SatoriWantsNoGcCardlessGranules();
 #endif
 
-inline bool SatoriHasPrecommitDeadlineExpired(int64_t deadline, bool beforeOsCommit = false)
+inline bool SatoriHasPrecommitDeadlineExpired(int64_t deadline, SatoriPrecommitPoint point = SatoriPrecommitPoint::Search)
 {
     if (deadline == 0)
     {
         return false;
     }
 #if _DEBUG
-    return SatoriIsNoGcPrecommitExpired(deadline, beforeOsCommit);
+    return SatoriIsNoGcPrecommitExpired(deadline, point);
 #else
-    (void)beforeOsCommit;
+    (void)point;
     return SatoriUtil::GetTimeStamp() - deadline >= 0;
 #endif
 }

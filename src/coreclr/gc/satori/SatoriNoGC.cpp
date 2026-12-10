@@ -108,6 +108,7 @@ struct SatoriNoGcTestState
     int64_t ResumeToPause2;
     int64_t Pause1SearchBudget;
     int64_t Pause1OsCommitBudget;
+    int64_t Pause1CardlessGranulesOnly;
 
     int64_t QuietPrepPauses;
     int64_t ActivatedInPause;
@@ -125,9 +126,15 @@ struct SatoriNoGcTestState
     int64_t Pause2ElapsedUs;
     int64_t TrimmerWorkDuringActive;
     int64_t Pause1SearchChecks;
-    int64_t Pause1OsCommitsStarted;
+    int64_t Pause1CardCommitsStarted;
+    int64_t Pause1PayloadCommitsStarted;
+    // The SatoriPrecommitPoint at which the Pause 1 precommit stopped on its deadline, or 0.
+    int64_t Pause1ExpiredAt;
     int64_t Pause1VerifyProblems;
     int64_t CanDecommitCards;
+    // Uncapped usable counts in Pause 1 right before and after the Checked finalization queue is grown, or -1.
+    int64_t UsableBeforeQueueResize;
+    int64_t UsableAfterQueueResize;
 };
 
 static SatoriNoGcTestState* s_noGcTestState = nullptr;
@@ -145,52 +152,57 @@ static bool IsNoGcTestHookEnabled()
     return s_noGcTestEnabled == 1;
 }
 
-bool SatoriIsNoGcPrecommitExpired(int64_t deadline, bool beforeOsCommit)
+bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point)
 {
     _ASSERTE(deadline != 0);
-    if (s_deterministicPause1Active && s_noGcTestState != nullptr)
+    SatoriNoGcTestState* testState = s_noGcTestState;
+    bool expired;
+    if (s_deterministicPause1Active && testState != nullptr)
     {
-        if (beforeOsCommit)
+        int64_t& budget = point == SatoriPrecommitPoint::Search ? testState->Pause1SearchBudget : testState->Pause1OsCommitBudget;
+        if (point == SatoriPrecommitPoint::Search)
         {
-            if (s_noGcTestState->Pause1OsCommitBudget > 0)
-            {
-                if (s_noGcTestState->Pause1OsCommitBudget == 1)
-                {
-                    return true;
-                }
-
-                s_noGcTestState->Pause1OsCommitBudget--;
-            }
-
-            s_noGcTestState->Pause1OsCommitsStarted++;
-            return false;
+            testState->Pause1SearchChecks++;
         }
 
-        s_noGcTestState->Pause1SearchChecks++;
-        if (s_noGcTestState->Pause1SearchBudget > 0)
+        // A budget of n lets n - 1 checks pass and expires on the n-th and every later one.
+        expired = budget == 1;
+        if (budget > 1)
         {
-            if (s_noGcTestState->Pause1SearchBudget == 1)
-            {
-                return true;
-            }
-
-            s_noGcTestState->Pause1SearchBudget--;
+            budget--;
         }
-
-        return false;
     }
-
-    if (SatoriUtil::GetTimeStamp() - deadline >= 0)
+    else
     {
-        return true;
+        expired = SatoriUtil::GetTimeStamp() - deadline >= 0;
     }
 
-    if (beforeOsCommit && s_noGcTestState != nullptr)
+    if (testState != nullptr)
     {
-        s_noGcTestState->Pause1OsCommitsStarted++;
+        if (expired)
+        {
+            if (testState->Pause1ExpiredAt == 0)
+            {
+                testState->Pause1ExpiredAt = (int64_t)point;
+            }
+        }
+        else if (point == SatoriPrecommitPoint::CardSliceCommit)
+        {
+            testState->Pause1CardCommitsStarted++;
+        }
+        else if (point == SatoriPrecommitPoint::PayloadCommit)
+        {
+            testState->Pause1PayloadCommitsStarted++;
+        }
     }
 
-    return false;
+    return expired;
+}
+
+// Whether the Pause 1 precommit takes only the cold granules whose card slices are decommitted.
+bool SatoriWantsNoGcCardlessGranules()
+{
+    return s_deterministicPause1Active && s_noGcTestState != nullptr && s_noGcTestState->Pause1CardlessGranulesOnly != 0;
 }
 
 void SatoriNoteTrimmerActivePass(bool isNoGcActive)
@@ -489,9 +501,13 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         testState->UsableAtActivation = 0;
         testState->Pause2ElapsedUs = 0;
         testState->Pause1SearchChecks = 0;
-        testState->Pause1OsCommitsStarted = 0;
+        testState->Pause1CardCommitsStarted = 0;
+        testState->Pause1PayloadCommitsStarted = 0;
+        testState->Pause1ExpiredAt = 0;
         testState->Pause1VerifyProblems = 0;
         testState->CanDecommitCards = SatoriUtil::CanDecommitCardSlices() ? 1 : 0;
+        testState->UsableBeforeQueueResize = -1;
+        testState->UsableAfterQueueResize = -1;
     }
 #endif
     if (m_noGcState == NOGC_ACTIVE)
@@ -667,9 +683,18 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         if (trimmerStopped)
         {
 #if _DEBUG
+            if (testState != nullptr)
+            {
+                testState->UsableBeforeQueueResize = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
+            }
+
             // Checked builds start the finalization queue small to exercise overflow, which forces a full GC and ends a region.
             // Resize before counting headroom so any warm granule consumed by queue growth is accounted for by the top-up.
             m_heap->FinalizationQueue()->EnsureDefaultSize();
+            if (testState != nullptr)
+            {
+                testState->UsableAfterQueueResize = (int64_t)allocator->CountUsableGranules(SIZE_MAX);
+            }
 #endif
             size_t usable = allocator->CountUsableGranules(regions);
 #if _DEBUG

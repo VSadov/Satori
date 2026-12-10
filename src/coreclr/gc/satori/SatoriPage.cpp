@@ -465,10 +465,18 @@ size_t SatoriPage::TryClaimColdGranule(bool& budgetExpired, int64_t deadline)
             return SIZE_MAX;
         }
 
+        size_t eligible = ~(size_t)0;
+#if _DEBUG
+        if (deadline != 0 && SatoriWantsNoGcCardlessGranules())
+        {
+            // Test only: the granules that have no card slice, so that a test can stop a precommit between its two OS commits.
+            eligible = CardlessGranules(word);
+        }
+#endif
         size_t freeBits = VolatileLoad(&m_freeBitmap[word]);
         while (true)
         {
-            size_t coldFree = freeBits & ~VolatileLoadWithoutBarrier(&m_warmBitmap[word]);
+            size_t coldFree = freeBits & ~VolatileLoadWithoutBarrier(&m_warmBitmap[word]) & eligible;
             if (coldFree == 0)
             {
                 break;
@@ -532,7 +540,7 @@ bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired,
 
         size_t committedEnd = granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS);
         size_t toCommit = Satori::REGION_SIZE_GRANULARITY - (committedUnits << Satori::WATERMARK_UNIT_BITS);
-        if (SatoriHasPrecommitDeadlineExpired(deadline, /* beforeOsCommit */ true))
+        if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::PayloadCommit))
         {
             // Keep any card slice committed above, return the granule still cold, and stop without reporting OOM.
             PublishFreeGranules(granule, 1);
@@ -560,6 +568,23 @@ bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired,
         return true;
     }
 }
+
+#if _DEBUG
+// The granules of a word whose card slices are decommitted.
+size_t SatoriPage::CardlessGranules(size_t word)
+{
+    size_t bits = 0;
+    for (size_t i = 0; i < 64; i++)
+    {
+        if (m_commitWatermarks[word * 64 + i] & Satori::WATERMARK_NO_CARDS)
+        {
+            bits |= (size_t)1 << i;
+        }
+    }
+
+    return bits;
+}
+#endif
 
 // The free bits of a word, and when asked, only the free granules that are committed in full.
 // The warm bit of a granule is written before its free bit is set, so a free granule has its warm bit.
@@ -798,7 +823,7 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
         size_t sliceEnd = Start() + runEnd * Satori::CARD_SLICE_SIZE;
         size_t commitStart = ALIGN_DOWN(sliceStart, osPage);
         size_t commitEnd = ALIGN_UP(sliceEnd, osPage);
-        if (SatoriHasPrecommitDeadlineExpired(deadline, /* beforeOsCommit */ true))
+        if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::CardSliceCommit))
         {
             _ASSERTE(budgetExpired != nullptr);
             *budgetExpired = true;

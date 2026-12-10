@@ -286,6 +286,9 @@ public:
 
 private:
     size_t TryClaimColdGranule(bool& budgetExpired, int64_t deadline = 0);
+#if _DEBUG
+    size_t CardlessGranules(size_t word);
+#endif
     size_t FindRun(size_t count, bool fromTop, bool warmOnly);
     size_t FreeWord(size_t word, bool warmOnly);
     bool TryClearRun(size_t first, size_t count);
