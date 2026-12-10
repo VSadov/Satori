@@ -405,8 +405,8 @@ private:
     // The state changes only under m_noGcLock, with Interlocked::Exchange. ENTERING and ENDING exist only while the lock is held,
     // so a holder of the lock sees only NONE, ACTIVE or ENDED_EARLY.
     // No collection, global or thread-local, runs while the state is ACTIVE or ENDING, or while it is ENTERING after the
-    // confirmation pause of StartNoGcRegion. Then m_gcState is GC_STATE_NONE, and in the final confirmation pause
-    // m_nextGcIsFullGc is set to true and the barrier switches to skipping cards. (see StartNoGcRegion)
+    // confirmation pause of StartNoGcRegion. Then m_gcState is GC_STATE_NONE. A region changes neither m_nextGcIsFullGc nor
+    // the barrier state, so its stores mark cards unless the last GC selected a full GC next. (see StartNoGcRegion)
     //
     // No region, or it has ended and EndNoGcRegion has been called.
     static const int NOGC_NONE = 0;
@@ -973,7 +973,6 @@ private:
     void InitializeNoGc();
     void EnterNoGcLockCooperative();
     NOINLINE void OnNoGcAllowanceExhausted(size_t size, bool isLarge);
-    void SkipCardsUntilFullGc();
     void TearDownNoGcRegion(int finalState, int status, bool callbackDue);
     void ScheduleNoGcCallback(bool abandoned);
     void ScheduleFinalizerWork(FinalizerWorkItem* item);

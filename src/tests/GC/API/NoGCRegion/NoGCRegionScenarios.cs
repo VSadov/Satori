@@ -72,7 +72,7 @@ public class NoGCRegionScenarios
             (nameof(LatencyModesRoundTripAcrossRegion), LatencyModesRoundTripAcrossRegion),
             (nameof(ManyThreadsShareReserve), ManyThreadsShareReserve),
             (nameof(NestedStartAbandonsCallback), NestedStartAbandonsCallback),
-            (nameof(FullCollectionAfterRegion), FullCollectionAfterRegion),
+            (nameof(CollectionAfterRegionKeepsGeneration), CollectionAfterRegionKeepsGeneration),
             (nameof(YoungRefsIntoOldSurvive), YoungRefsIntoOldSurvive),
             (nameof(FinalizerOverflowEndsRegion), FinalizerOverflowEndsRegion),
             (nameof(ErrorPathsHonorSingleRetryAndRecover), ErrorPathsHonorSingleRetryAndRecover),
@@ -605,17 +605,30 @@ public class NoGCRegionScenarios
         Assert.Equal(0, Volatile.Read(ref s_abandonedCallbacks));
     }
 
-    private static void FullCollectionAfterRegion()
+    // A region does not make the next collection a full one.
+    private static void CollectionAfterRegionKeepsGeneration()
     {
+        // The control: where every collection is a full one, there is nothing to check.
         GC.Collect();
         int gen2 = GC.CollectionCount(2);
+        GC.Collect(1);
+        if (GC.CollectionCount(2) != gen2)
+        {
+            return;
+        }
+
+        // Each collection decides whether the next one is a full one, so start from the state that the control started from:
+        // after a full collection, the next one is not a full one unless something asks for it.
+        GC.Collect();
         StartRegion(16L * MB);
         Churn(1L * MB, new Random(5));
         GC.EndNoGCRegion();
 
-        // The first collection after a region is a full collection, whatever was asked for.
+        int gen1 = GC.CollectionCount(1);
+        gen2 = GC.CollectionCount(2);
         GC.Collect(1);
-        Assert.True(GC.CollectionCount(2) > gen2, "the first collection after the region was not a full collection");
+        Assert.True(GC.CollectionCount(1) > gen1, "no collection after the region");
+        Assert.True(GC.CollectionCount(2) == gen2, "the first collection after the region was a full collection");
     }
 
     private sealed class Payload
@@ -644,8 +657,8 @@ public class NoGCRegionScenarios
         Assert.True(p != null && p.Id == id && p.Check == Payload.Checksum(id), $"{where}: expected the payload {id}");
     }
 
-    // A region marks no cards for the references from old objects to the ones that it allocates,
-    // so the first collection after it must not rely on cards.
+    // The barrier marks cards during a region, so the gen1 collections after it find the references from old objects
+    // to the ones that the region allocates.
     private static void YoungRefsIntoOldSurvive()
     {
         const int Slots = 1 << 20;

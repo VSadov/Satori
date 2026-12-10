@@ -46,7 +46,8 @@
 // While a no-GC region is active, no collection of any kind starts: no global one, concurrent or blocking, and no thread-local one.
 //  - The start closes admission to new collections, lets any collection admitted earlier finish, stops the trimmer, ensures that enough
 //    ordinary granules are committed in full, and activates the region inside the quiet confirmation pause before resuming the runtime.
-//    In that pause it also makes the next GC a full GC and lets the barrier skip cards. (see SkipCardsUntilFullGc)
+//  - The barrier keeps the state that the last GC selected, so the stores of the region mark cards as usual, unless that GC decided that
+//    the next one is a full GC, which does not use them. The first GC after the region is of whatever generation the heuristics choose.
 //  - Headroom is prepared as committed capacity, not preformatted regions: StartNoGcRegion counts the cached regions, which are all
 //    committed in full, and then whole free-and-warm granules across pages, precommitting only any cold shortfall directly into warm free granules.
 //    SatoriRegion instances are formatted only on demand when a mutator claims a granule. Huge objects commit their memory when they are
@@ -65,9 +66,9 @@
 //    and prepare that deficit once (growing pages if needed) without holding private claims across resumes, followed by a second
 //    quiet pause that commits any remaining residual on existing pages with no time cap. Collection counts change only if preparation
 //    had to fall back to the single full blocking GC retry. It also does not suspend the runtime to deliver a callback.
-//  - The first global GC after a region is a full GC, whatever was requested. In exchange the barrier marks no cards during the region.
-//    The stock GC instead treats the start as a full blocking GC. Satori defers the full GC until after the region, and runs it
-//    concurrently whenever it would run any other full GC concurrently.
+//  - The stock GC treats the start as a full blocking GC. Satori collects neither at the start, unless preparation falls back to its
+//    single full blocking GC, nor because of the region after it ends. Skipping cards during the region would save the barrier a little
+//    for stores of young references into old objects, but would make the first GC after every region a full GC.
 //  - After an early end, EndNoGcRegion reports induced or allocation exceeded. The stock GC reports not in progress then. All three throw.
 //  - Large and pinned objects, and small ones that the large allocator serves, are charged by their size. The bytes that are already
 //    in the allocation context of a thread at the start are not charged.
@@ -557,8 +558,11 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     {
         _ASSERTE(m_gcState == GC_STATE_NONE && m_deferredSweepCount == 0);
         _ASSERTE(!m_trimmer.IsActive());
+        // The barrier state is the one that the last GC selected: it skips cards only if that GC decided that the next one is a full GC.
+        // The region changes neither. (see BlockingCollectImpl)
+        _ASSERTE(m_barrierState == BARRIER_STATE_NOT_CONCURRENT ||
+            (m_barrierState == BARRIER_STATE_SKIPPING_CARDS && m_nextGcIsFullGc));
 
-        SkipCardsUntilFullGc();
         m_noGcSequence++;
         m_noGcSmallAllowance = (int64_t)smallAllowance;
         m_noGcLargeAllowance = (int64_t)largeAllowance;
@@ -895,34 +899,6 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
     }
 }
 
-// The runtime is suspended, no collection runs, and none can start before the region ends.
-// Nothing collects during the region, so the cards would serve only the first collection after it. Make that collection a full GC,
-// which does not use them, and stop marking them. This is the state that BlockingCollectImpl selects when AdjustHeuristics has decided
-// that the next GC is a full GC:
-//  - A full GC does not use the remembered set, it promotes all regions and rearms their cards. If it marks concurrently, it switches
-//    the barrier to concurrent before it marks anything.
-//  - Thread-local GCs do not use cards, and the escape tracking of the barrier is the same in both states.
-//  - Cards marked before the switch are harmless.
-//  - The flag only goes from false to true here. The GC that ran with it false did the work that a gen1 GC after it would need,
-//    which now goes unused. Only a GC may set it back to false, in AdjustHeuristics, and then it selects the barrier state again.
-// Nothing in the no-GC region undoes this: the region's stores marked no cards, so only a full GC may follow.
-void SatoriRecycler::SkipCardsUntilFullGc()
-{
-    _ASSERTE(m_gcState == GC_STATE_NONE);
-    // Only a concurrent GC makes the barrier concurrent (or switching), and its blocking stage makes it nonconcurrent again.
-    _ASSERTE(m_barrierState == BARRIER_STATE_NOT_CONCURRENT || m_barrierState == BARRIER_STATE_SKIPPING_CARDS);
-
-    // the promise first, then the state that relies on it
-    m_nextGcIsFullGc = true;
-    if (m_barrierState != BARRIER_STATE_SKIPPING_CARDS)
-    {
-        // The barrier state is published to the barriers with the runtime suspended. Without concurrent GC the barriers between GCs
-        // may not check the state at all, and the EE switches to barrier code that is specialized for it. (see ToggleWriteBarrier)
-        ToggleWriteBarrier(BARRIER_STATE_SKIPPING_CARDS, /* eeSuspended */ true);
-        m_barrierState = BARRIER_STATE_SKIPPING_CARDS;
-    }
-}
-
 // Ends the active region. m_noGcLock is held and the state is ACTIVE. No collection runs, and none can start until the last step.
 // A registered callback runs if it is due, else it is abandoned. The order of the steps matters.
 void SatoriRecycler::TearDownNoGcRegion(int finalState, int status, bool callbackDue)
@@ -931,8 +907,9 @@ void SatoriRecycler::TearDownNoGcRegion(int finalState, int status, bool callbac
     _ASSERTE(m_noGcState == NOGC_ACTIVE);
     // TryStartGC refuses before its CAS, and the start waited for the collections that were admitted earlier.
     _ASSERTE(m_gcState == GC_STATE_NONE);
-    // Set in the confirmation pause of the start. Only a GC changes them.
-    _ASSERTE(m_nextGcIsFullGc && m_barrierState == BARRIER_STATE_SKIPPING_CARDS);
+    // Selected by the last GC before the region. Only a GC changes them.
+    _ASSERTE(m_barrierState == BARRIER_STATE_NOT_CONCURRENT ||
+        (m_barrierState == BARRIER_STATE_SKIPPING_CARDS && m_nextGcIsFullGc));
 
     // charging stops, admission stays closed
     Interlocked::Exchange(&m_noGcState, NOGC_ENDING);
