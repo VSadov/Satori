@@ -9,7 +9,9 @@ using Xunit;
 
 public static class ConcurrentDependentHandles
 {
-    private const int AnchorNodeCount = 256 * 1024;
+    private const int AnchorBlockSize = 512 * 1024;
+    private const int TenuredAnchorBlockCount = 48;
+    private const int EphemeralAnchorBlockCount = 4;
     // Exceeds SatoriRecycler::CC_DH_ROUNDS (4) so every concurrent GC runs all
     // concurrent dependent-handle rounds and finishes the tail in the blocking pass.
     private const int ChainDepth = 5;
@@ -70,15 +72,22 @@ public static class ConcurrentDependentHandles
         {
             GCSettings.LatencyMode = lowLatency ? GCLatencyMode.LowLatency : GCLatencyMode.Interactive;
 
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            // Establish a tenured baseline large enough that m_totalLimit keeps Gen1 collections
+            // from upgrading to Gen2 via m_nextGcIsFullGc, and Gen2 collections exceed concMarkThreshold.
+            byte[][] tenuredAnchor = BuildByteBlocks(TenuredAnchorBlockCount);
             object?[][] tenuredCards = BuildTenuredCardArrays();
             GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
 
-            // Populate m_ephemeralMarkingEstimate above concMarkThreshold so Gen1 also runs concurrently in Interactive mode.
-            Node[] ephemeralAnchor = BuildAnchorGraph(AnchorNodeCount);
-            GC.Collect(1, GCCollectionMode.Forced, blocking: true);
-            GC.Collect(1, GCCollectionMode.Forced, blocking: true);
+            // Seed m_ephemeralMarkingEstimate above concMarkThreshold so Gen1 also runs concurrently in Interactive mode.
+            byte[][] ephemeralAnchor = generation == 1 ? BuildByteBlocks(EphemeralAnchorBlockCount) : [];
+            if (generation == 1)
+            {
+                GC.Collect(1, GCCollectionMode.Forced, blocking: true);
+                GC.Collect(1, GCCollectionMode.Forced, blocking: true);
+            }
 
+            GCKind gcKind = generation == 1 ? GCKind.Ephemeral : GCKind.FullBlocking;
             using CancellationTokenSource cts = new();
             Thread[] mutators = StartBackgroundMutators(tenuredCards, cts.Token);
             int concurrentCollections = 0;
@@ -87,13 +96,21 @@ public static class ConcurrentDependentHandles
             {
                 for (int iter = 0; iter < ConcurrentIterations; iter++)
                 {
+                    if (generation == 1)
+                    {
+                        // Refresh young occupancy each iteration so anchor regions do not age into Gen2.
+                        ephemeralAnchor = BuildByteBlocks(EphemeralAnchorBlockCount);
+                    }
+
                     using ChainBatch batch = CreateBatch(iter);
                     ClearStack();
 
+                    long beforeIndex = GC.GetGCMemoryInfo(gcKind).Index;
                     int before = GC.CollectionCount(generation);
                     WaitForConcurrentCollection(generation, before + 1);
 
-                    if (GC.GetGCMemoryInfo().Concurrent)
+                    GCMemoryInfo gcInfo = GC.GetGCMemoryInfo(gcKind);
+                    if (gcInfo.Index > beforeIndex && gcInfo.Concurrent)
                     {
                         concurrentCollections++;
                     }
@@ -119,6 +136,7 @@ public static class ConcurrentDependentHandles
             }
 
             GC.KeepAlive(ephemeralAnchor);
+            GC.KeepAlive(tenuredAnchor);
             GC.KeepAlive(tenuredCards);
             Assert.True(concurrentCollections >= ConcurrentIterations / 2, $"Expected concurrent GCs, observed {concurrentCollections} of {ConcurrentIterations}.");
         }
@@ -129,15 +147,15 @@ public static class ConcurrentDependentHandles
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static Node[] BuildAnchorGraph(int count)
+    private static byte[][] BuildByteBlocks(int count)
     {
-        var nodes = new Node[count];
-        for (int i = 0; i < count; i++)
+        var blocks = new byte[count][];
+        for (int i = 0; i < blocks.Length; i++)
         {
-            nodes[i] = new Node { Id = i, Next = i > 0 ? nodes[i - 1] : null };
+            blocks[i] = new byte[AnchorBlockSize];
         }
 
-        return nodes;
+        return blocks;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
