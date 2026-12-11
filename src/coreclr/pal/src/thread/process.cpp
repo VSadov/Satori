@@ -1526,7 +1526,7 @@ PROCLaunchCreateDump(
         {
             fprintf(stderr, "Problem reading from createdump child_read_pipe: %s (%d)\n", strerror(errno), errno);
             close(child_write_pipe);
-            exit(-1);
+            _exit(EXIT_FAILURE);
         }
 
         // Only dup the child's stderr if there is error buffer
@@ -1558,7 +1558,7 @@ PROCLaunchCreateDump(
             if (execve(argv[0], (char**)argv, palEnvironment) == -1)
             {
                 fprintf(stderr, "Problem launching createdump (may not have execute permissions): execve(%s) FAILED %s (%d)\n", argv[0], strerror(errno), errno);
-                exit(-1);
+                _exit(EXIT_FAILURE);
             }
         }
     }
@@ -2077,8 +2077,7 @@ PROCAbort(int signal, siginfo_t* siginfo, void* context)
 
     PROCCreateCrashDumpIfEnabled(signal, siginfo, context, CrashDumpSerialize_WaitInfinite);
 
-    // Restore all signals; the SIGABORT handler to prevent recursion and
-    // the others to prevent multiple core dumps from being generated.
+    // Restore the signals that abort() relies on to end the process. See SEHCleanupSignals.
     SEHCleanupSignals(false /* isChildProcess */);
 
     // Abort the process after waiting for the core dump to complete

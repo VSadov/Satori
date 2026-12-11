@@ -446,6 +446,7 @@ int32_t CryptoNative_SslRenegotiate(SSL* ssl, int32_t* error)
 {
     ERR_clear_error();
 
+    // These are not I/O operations; their failure reasons are on the error queue, not in SSL_get_error.
 #if defined NEED_OPENSSL_1_1 || defined NEED_OPENSSL_3_0
     // TLS1.3 uses different API for renegotiation/delayed client cert request
     #ifndef TLS1_3_VERSION
@@ -458,7 +459,7 @@ int32_t CryptoNative_SslRenegotiate(SSL* ssl, int32_t* error)
         int ret = SSL_verify_client_post_handshake(ssl);
         if (ret != 1)
         {
-            *error = CryptoNative_SslGetError(ssl, ret);
+            *error = SSL_ERROR_SSL;
         }
         return ret;
     }
@@ -474,7 +475,7 @@ int32_t CryptoNative_SslRenegotiate(SSL* ssl, int32_t* error)
         int ret = SSL_renegotiate(ssl);
         if(ret != 1)
         {
-            *error = CryptoNative_SslGetError(ssl, ret);
+            *error = SSL_ERROR_SSL;
         }
         return ret;
     }
@@ -517,6 +518,17 @@ void CryptoNative_SslSetAcceptMovingWriteBuffer(SSL* ssl)
 int32_t CryptoNative_SslDoHandshake(SSL* ssl, int32_t* errorCode)
 {
     ERR_clear_error();
+    // this peek ensures that the SSL handshake state machine starts processing
+    // renegotiation and post-handshake client cert requests (mirrors
+    // CryptoNative_SslHandshake; this entry point drives socket-bound sessions
+    // where OpenSSL owns the fd)
+    // SSL_peek can perform I/O on the fd and mutate errno; save/restore it so the
+    // last error reported to managed code (SetLastError=true) reflects the
+    // SSL_do_handshake attempt rather than the peek.
+    int peekErrno = errno;
+    SSL_peek(ssl, NULL, 0);
+    errno = peekErrno;
+
     int32_t ret = SSL_do_handshake(ssl);
     // See CryptoNative_SslWrite: preserve errno across SSL_get_error.
     int savedErrno = errno;
@@ -556,7 +568,12 @@ int32_t CryptoNative_SslHandshake(
 
     // this peek ensures that the SSL handshake state machine starts processing
     // renegotiation and post-handshake client cert requests
+    // Guard errno the same way CryptoNative_SslDoHandshake does: this shim is also
+    // P/Invoked with SetLastError=true, so save/restore errno around SSL_peek so the
+    // last error reflects the SSL_do_handshake attempt rather than the peek.
+    int peekErrno = errno;
     SSL_peek(ssl, NULL, 0);
+    errno = peekErrno;
 
     int32_t result = SSL_do_handshake(ssl);
     *errorCode = (result == 1) ? SSL_ERROR_NONE : CryptoNative_SslGetError(ssl, result);

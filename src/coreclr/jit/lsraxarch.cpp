@@ -509,8 +509,8 @@ int LinearScan::BuildNode(GenTree* tree)
                 buildInternalIntRegisterDefForNode(tree, availableIntRegs & ~SRBM_RAX);
                 BuildUse(addr, availableIntRegs & ~SRBM_RAX);
                 BuildUse(data, availableIntRegs & ~SRBM_RAX);
-                BuildDef(tree, SRBM_RAX);
                 buildInternalRegisterUses();
+                BuildDef(tree, SRBM_RAX);
                 srcCount = 2;
                 assert(dstCount == 1);
                 break;
@@ -2787,7 +2787,7 @@ int LinearScan::BuildHWIntrinsic(GenTreeHWIntrinsic* intrinsicTree, int* pDstCou
                 if (!m_compiler->compOpportunisticallyDependsOn(InstructionSet_AVX512))
                 {
                     // If AVX is not supported, we need to specifically allocate XMM0 because we will eventually
-                    // generate a pblendvpd, which requires XMM0 specifically for the mask register.
+                    // generate blendvp*, which requires XMM0 specifically for the mask register.
                     buildInternalFloatRegisterDefForNode(intrinsicTree,
                                                          m_compiler->compOpportunisticallyDependsOn(InstructionSet_AVX)
                                                              ? lowSIMDRegs()
