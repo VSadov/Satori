@@ -15,8 +15,7 @@
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
-// 6 - IGCToCLREventSink::FireGCThreadLocalCollection
-#define EE_INTERFACE_MAJOR_VERSION 6
+#define EE_INTERFACE_MAJOR_VERSION 5
 
 struct ScanContext;
 struct gc_alloc_context;
