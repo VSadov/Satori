@@ -443,8 +443,8 @@ size_t SatoriPage::CountWarmFreeGranules(size_t limit)
     size_t wordCount = GranuleCount() / 64;
     for (size_t word = FirstGranule() / 64; word < wordCount && count < limit; word++)
     {
-        // An acquire on m_freeBitmap pairs with PublishFreeGranules, so m_warmBitmap reflects the free granules in it.
-        size_t warmFree = VolatileLoad(&m_freeBitmap[word]) & VolatileLoadWithoutBarrier(&m_warmBitmap[word]);
+        // Relaxed: the unpaused count is advisory, and decisive counts run with mutators, GC, sweep, and trimmer stopped.
+        size_t warmFree = VolatileLoadWithoutBarrier(&m_freeBitmap[word]) & VolatileLoadWithoutBarrier(&m_warmBitmap[word]);
         if (warmFree != 0)
         {
             count += (size_t)SatoriUtil::PopCount64(warmFree);
@@ -473,7 +473,7 @@ size_t SatoriPage::TryClaimColdGranule(bool& budgetExpired, int64_t deadline)
             eligible = CardlessGranules(word);
         }
 #endif
-        size_t freeBits = VolatileLoad(&m_freeBitmap[word]);
+        size_t freeBits = VolatileLoadWithoutBarrier(&m_freeBitmap[word]);
         while (true)
         {
             size_t coldFree = freeBits & ~VolatileLoadWithoutBarrier(&m_warmBitmap[word]) & eligible;

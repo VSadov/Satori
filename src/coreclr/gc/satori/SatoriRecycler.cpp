@@ -871,7 +871,7 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
     // That holds because every GC starts on a thread in the cooperative mode, and nothing between this check and the CAS may poll
     // for suspension or switch to the preemptive mode: the confirmation pause of StartNoGcRegion then sees every GC that passed
     // the check before the region closed admission. (see StartNoGcRegion)
-    // An acquire: pairs with the final Exchange in TearDownNoGcRegion.
+    // An acquire: pairs with the final Exchange in TearDownNoGcRegion, before reading collection requests below.
     if (m_gcState != GC_STATE_NONE || BlocksCollections(VolatileLoad(&m_noGcState)))
     {
         return;

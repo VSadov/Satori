@@ -157,11 +157,10 @@ public:
     }
 
     // The sequence of the active region, or 0. Tags of charged allocation contexts compare with this.
-    // An acquire: StartNoGcRegion sets the sequence before it publishes NOGC_ACTIVE, so a thread that sees the state
-    // also sees the sequence of that region, and a tag of an earlier region never matches it.
+    // m_noGcSequence changes only during the activation pause, while cooperative callers and thread detach cannot run, and RestartEE publishes it.
     FORCEINLINE uint64_t ActiveNoGcSequence()
     {
-        return VolatileLoad(&m_noGcState) == NOGC_ACTIVE ? m_noGcSequence : 0;
+        return m_noGcState == NOGC_ACTIVE ? m_noGcSequence : 0;
     }
 
     FORCEINLINE bool NeedsNoGcAllowanceCheck(size_t size, bool isLarge)
@@ -429,7 +428,7 @@ private:
     // Lock order: this lock before the locks of the allocator and of the queues.
     SatoriLock m_noGcLock;
     // under m_noGcLock
-    volatile uint64_t m_noGcSequence;
+    uint64_t m_noGcSequence;
     int m_noGcEndStatus;
     int64_t m_noGcSmallAllowance;
     int64_t m_noGcLargeAllowance;

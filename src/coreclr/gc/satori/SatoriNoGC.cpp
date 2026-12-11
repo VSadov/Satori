@@ -316,7 +316,7 @@ void SatoriAllocator::PrepareNoGcGranules(size_t deficit)
             }
         };
 
-        int32_t currentPageAdds = VolatileLoad(&m_pageAddsCompleted);
+        int32_t currentPageAdds = m_pageAddsCompleted;
         if (currentPageAdds != pageAddsCompleted)
         {
             creditExternalRegularPageAdds((uint32_t)(currentPageAdds - pageAddsCompleted));
@@ -358,7 +358,7 @@ void SatoriAllocator::PrepareNoGcGranules(size_t deficit)
             locked = m_pageAddLock.TryEnterFor(Satori::PAGE_ADD_LOCK_TIMEOUT_MS);
         }
 
-        int32_t completedAfterWait = VolatileLoad(&m_pageAddsCompleted);
+        int32_t completedAfterWait = m_pageAddsCompleted;
         if (completedAfterWait != pageAddsCompleted)
         {
             LeavePageAdd(locked, escaped);
@@ -566,7 +566,7 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
         {
             // Help any admitted collection or deferred sweep finish outside the pause, and poll so a blocking GC can suspend us.
             uint32_t idlePasses = 0;
-            while (VolatileLoad(&m_gcState) != GC_STATE_NONE || VolatileLoad(&m_deferredSweepCount) != 0)
+            while (m_gcState != GC_STATE_NONE || VolatileLoadWithoutBarrier(&m_deferredSweepCount) != 0)
             {
                 if (!HelpOnce(/* waitForGC */ true))
                 {
@@ -589,7 +589,8 @@ int SatoriRecycler::StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint6
             pauseStart = SatoriUtil::GetTimeStamp();
             pauses++;
 
-            if (m_gcState != GC_STATE_NONE || m_deferredSweepCount != 0)
+            // Acquire on m_deferredSweepCount: a native worker returns swept regions before decrementing it, and SuspendEE does not stop workers.
+            if (m_gcState != GC_STATE_NONE || VolatileLoad(&m_deferredSweepCount) != 0)
             {
                 GCToEEInterface::RestartEE(/* bFinishedGC */ false);
                 inFlightGcPauses++;
@@ -891,8 +892,8 @@ int SatoriRecycler::EndNoGcRegion()
         // Concurrent threads can each pass CheckNoGcAllowance and overshoot before EndNoGcRegion is called.
         // A large object is charged by its size. A small balance includes refills that are not allocated yet, but those are
         // bounded by the slack of the allowance, so it goes negative only when more was allocated than requested. (see TakeNoGcSmallSlack)
-        int64_t smallLeft = VolatileLoad(&m_noGcSmallRemaining);
-        int64_t largeLeft = VolatileLoad(&m_noGcLargeRemaining);
+        int64_t smallLeft = m_noGcSmallRemaining;
+        int64_t largeLeft = m_noGcLargeRemaining;
         bool exceeded = smallLeft + m_noGcSmallWithheld < 0 || largeLeft + m_noGcLargeWithheld < 0;
         // An allocation that crossed the callback threshold concurrently with another one may have passed its check without
         // making the callback due. The threshold was crossed all the same. (see OnNoGcAllowanceExhausted)
@@ -923,7 +924,7 @@ void SatoriRecycler::OnNoGcAllowanceExhausted(size_t size, bool isLarge)
     EnterNoGcLockCooperative();
 
     volatile int64_t* remaining = isLarge ? &m_noGcLargeRemaining : &m_noGcSmallRemaining;
-    if (m_noGcState == NOGC_ACTIVE && VolatileLoad(remaining) < (int64_t)size)
+    if (m_noGcState == NOGC_ACTIVE && *remaining < (int64_t)size)
     {
         if (m_noGcCallback != nullptr)
         {
@@ -933,7 +934,7 @@ void SatoriRecycler::OnNoGcAllowanceExhausted(size_t size, bool isLarge)
             ScheduleNoGcCallback(/* abandoned */ false);
         }
 
-        if (VolatileLoad(remaining) < (int64_t)size)
+        if (*remaining < (int64_t)size)
         {
             // a callback ran above
             _ASSERTE(m_noGcCallback == nullptr);
@@ -975,8 +976,8 @@ enable_no_gc_region_callback_status SatoriRecycler::EnableNoGcRegionCallback(NoG
     smallWithheld = ALIGN_UP(max(smallWithheld, (size_t)1), Satori::OBJECT_ALIGNMENT);
     largeWithheld = ALIGN_UP(largeWithheld, Satori::OBJECT_ALIGNMENT);
 
-    if (VolatileLoad(&m_noGcSmallRemaining) <= (int64_t)smallWithheld ||
-        VolatileLoad(&m_noGcLargeRemaining) <= (int64_t)largeWithheld)
+    if (m_noGcSmallRemaining <= (int64_t)smallWithheld ||
+        m_noGcLargeRemaining <= (int64_t)largeWithheld)
     {
         return insufficient_budget;
     }
