@@ -190,7 +190,6 @@ public:
     virtual
     void FirePrvDestroyGCHandle(void *handleID) PURE_VIRTUAL
 
-    // Added in EE_INTERFACE_MAJOR_VERSION 6
     // Escaped sizes are region totals in bytes, sampled at collection entry
     // and after publishing pending finalizers.
     virtual

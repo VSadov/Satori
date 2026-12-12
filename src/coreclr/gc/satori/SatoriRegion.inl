@@ -265,13 +265,6 @@ inline SatoriObject* SatoriRegion::FirstObject()
 
 inline bool SatoriRegion::ThreadLocalCollectionEventEnabled()
 {
-#ifdef BUILD_AS_STANDALONE
-    if (g_runtimeSupportedVersion.MajorVersion < 6)
-    {
-        return false;
-    }
-#endif
-
     return EVENT_ENABLED(GCThreadLocalCollection);
 }
 
