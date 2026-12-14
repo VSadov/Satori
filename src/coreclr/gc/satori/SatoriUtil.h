@@ -869,11 +869,11 @@ public:
         return target;
     }
 
-    // DOTNET_GCHighMemPercent
+    // DOTNET_GCHighMemPercent, 95 by default. The memory above the threshold is kept free. (see GetAvailableMemory in SatoriRecycler.cpp)
     static uint32_t HighMemoryPercent()
     {
         uint32_t percent = (uint32_t)GCConfig::GetGCHighMemPercent();
-        return percent == 0 ? 99 : min(99u, percent);
+        return percent == 0 ? 95 : min(99u, percent);
     }
 
     // DOTNET_gcGen2Target

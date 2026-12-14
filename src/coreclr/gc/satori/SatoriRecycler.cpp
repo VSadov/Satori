@@ -2056,7 +2056,7 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
 }
 
 // Returns the memory that is available above the reserve, and in *toLimit what is available up to the limit, and in *total the limit.
-// The reserve is 5% of the limit, or more when the high memory threshold is lower. With a hard limit, the heap keeps the same reserve below it.
+// The reserve is what is above the high memory threshold. With a hard limit, the heap keeps the same reserve below it.
 static size_t GetAvailableMemory(SatoriHeap* heap, size_t* total, size_t* toLimit)
 {
     bool isRestricted;
@@ -2076,8 +2076,7 @@ static size_t GetAvailableMemory(SatoriHeap* heap, size_t* total, size_t* toLimi
         available = min(available, restrictedAvailable);
     }
 
-    // Keep at least 5% free, or more when the configured threshold is lower.
-    uint32_t reservePercent = max(5u, 100u - SatoriUtil::HighMemoryPercent());
+    uint32_t reservePercent = 100u - SatoriUtil::HighMemoryPercent();
     uint64_t reserve = limit * reservePercent / 100;
     uint64_t aboveReserve = available > reserve ? available - reserve : 0;
 
