@@ -90,14 +90,13 @@ SatoriPage* SatoriPage::InitializeAt(size_t address, size_t pageSize, SatoriHeap
     // Where the slices are not decommitted, every granule has its cards from the start: no granule gets the WATERMARK_NO_CARDS bit below.
     _ASSERTE(SatoriUtil::CanDecommitCardSlices() ? commitSize < cardTableSize : commitSize >= cardTableSize);
 
-    if (!GCToOSInterface::VirtualCommit((void*)address, commitSize))
+    if (!heap->Commit((void*)address, commitSize))
     {
         GCToOSInterface::VirtualRelease(result, pageSize);
         status = InitStatus::CommitFailed;
         return nullptr;
     }
 
-    heap->IncBytesCommitted(commitSize);
     result->m_end = address + pageSize;
     result->m_firstRegion = address + cardTableSize;
     result->m_initialCommit = address + commitSize;
@@ -548,15 +547,14 @@ bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired,
             return false;
         }
 
-        if (!GCToOSInterface::VirtualCommit((void*)committedEnd, toCommit))
+        if (!m_heap->Commit((void*)committedEnd, toCommit))
         {
-            // Any card slice committed above is already accounted for in IncBytesCommitted and m_commitWatermarks[granule].
+            // Any card slice committed above is already accounted for in the heap's commit count and m_commitWatermarks[granule].
             PublishFreeGranules(granule, 1);
             outOfMemory = true;
             return false;
         }
 
-        m_heap->IncBytesCommitted(toCommit);
 #if _DEBUG
         m_freeStamps[granule] = Interlocked::Increment(&s_freeClock);
 #endif
@@ -830,12 +828,10 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
             return false;
         }
 
-        if (!GCToOSInterface::VirtualCommit((void*)commitStart, commitEnd - commitStart))
+        if (!m_heap->Commit((void*)commitStart, commitEnd - commitStart, sliceEnd - sliceStart))
         {
             return false;
         }
-
-        m_heap->IncBytesCommitted(sliceEnd - sliceStart);
 
         for (size_t g = granule; g < runEnd; g++)
         {
@@ -1389,13 +1385,12 @@ SatoriRegion* SatoriPage::FormatClaimed(size_t first, size_t count, size_t commi
     bool committedGaps = ForEachCommitGap(this, first, count, committed, m_commitWatermarks,
         [&](size_t gapStart, size_t gapEnd)
         {
-            if (!GCToOSInterface::VirtualCommit((void*)gapStart, gapEnd - gapStart))
+            if (!m_heap->Commit((void*)gapStart, gapEnd - gapStart))
             {
                 failedAt = gapStart;
                 return false;
             }
 
-            m_heap->IncBytesCommitted(gapEnd - gapStart);
             return true;
         }
     );

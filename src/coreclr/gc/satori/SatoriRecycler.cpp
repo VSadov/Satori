@@ -301,6 +301,12 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_prevGen1Budget = MIN_GEN1_BUDGET;
     m_gen1OverrunPerCycle = 0;
     m_availableMemory = 0;
+    m_isMemoryLow = false;
+    m_committedAfterTrim = 0;
+    m_trimCount = 0;
+    m_memoryCheckAt = 0;
+    m_memoryCheckBusy = 0;
+    m_reusableCommittedBytes = 0;
     m_reusableTargetPercent = SatoriUtil::ReusableTarget();
     m_reusableLimit = 0;
     m_reusableLimitAtPlan = 0;
@@ -901,6 +907,7 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
     if (Interlocked::CompareExchange(&m_gcState, newState, GC_STATE_NONE) == GC_STATE_NONE)
     {
         VolatileStore(&m_gcStartSequence, m_gcStartSequence + 1);
+        m_heap->Allocator()->ResetWorkChunkFailure();
 
         CollectionRequest& gen1Request = m_compactionRequests[0];
         CollectionRequest& gen2Request = m_compactionRequests[1];
@@ -2017,6 +2024,9 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
     // It also comes before a GC that this call may start.
     MaybeCheckFullGCApproach();
 
+    // Nor does the GC rate hold back a check of the memory, when it is due.
+    CheckMemoryBeforeAlloc(0);
+
     int generation = 0;
 
     if (GetNowMillis() < m_gcNextTimeTarget)
@@ -2045,10 +2055,12 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
     HelpOnce();
 }
 
-size_t GetAvailableMemory()
+// Returns the memory that is available above the reserve, and in *toLimit what is available up to the limit, and in *total the limit.
+// The reserve is 5% of the limit, or more when the high memory threshold is lower. With a hard limit, the heap keeps the same reserve below it.
+static size_t GetAvailableMemory(SatoriHeap* heap, size_t* total, size_t* toLimit)
 {
     bool isRestricted;
-    uint64_t total = GCToOSInterface::GetPhysicalMemoryLimit(&isRestricted);
+    uint64_t limit = GCToOSInterface::GetPhysicalMemoryLimit(&isRestricted);
     uint64_t available;
 #ifdef TARGET_WINDOWS
     uint64_t availableCommit;
@@ -2060,20 +2072,81 @@ size_t GetAvailableMemory()
     if (isRestricted)
     {
         uint64_t restrictedAvailable;
-        GCToOSInterface::GetMemoryStatus(total, nullptr, &restrictedAvailable, nullptr);
+        GCToOSInterface::GetMemoryStatus(limit, nullptr, &restrictedAvailable, nullptr);
         available = min(available, restrictedAvailable);
     }
 
     // Keep at least 5% free, or more when the configured threshold is lower.
-    uint64_t reserve = total * max(5u, 100u - SatoriUtil::HighMemoryPercent()) / 100;
-    available = available > reserve ? available - reserve : 0;
+    uint32_t reservePercent = max(5u, 100u - SatoriUtil::HighMemoryPercent());
+    uint64_t reserve = limit * reservePercent / 100;
+    uint64_t aboveReserve = available > reserve ? available - reserve : 0;
 
 #ifdef TARGET_WINDOWS
     // Windows reports commit headroom; Unix reports free swap, which is not a commit limit.
     available = min(available, availableCommit);
+    aboveReserve = min(aboveReserve, availableCommit);
 #endif
 
-    return (size_t)available;
+    size_t hardLimit = heap->HardLimit();
+    if (hardLimit != 0)
+    {
+        size_t committed = heap->GetBytesCommitted();
+        uint64_t toHardLimit = hardLimit > committed ? hardLimit - committed : 0;
+        uint64_t hardReserve = (uint64_t)hardLimit * reservePercent / 100;
+        limit = min(limit, (uint64_t)hardLimit);
+        available = min(available, toHardLimit);
+        aboveReserve = min(aboveReserve, toHardLimit > hardReserve ? toHardLimit - hardReserve : 0);
+    }
+
+    *total = (size_t)limit;
+    *toLimit = (size_t)available;
+    return (size_t)aboveReserve;
+}
+
+// Reads the memory status, and sets when CheckMemoryBeforeAlloc reads it again: when the heap has committed half of what is available.
+// Returns the memory available above the reserve, and in *total the limit, and in *toLimit what is available up to the limit.
+size_t SatoriRecycler::CheckAvailableMemory(size_t* total, size_t* toLimit)
+{
+    size_t available = GetAvailableMemory(m_heap, total, toLimit);
+    VolatileStore(&m_memoryCheckAt, m_heap->GetBytesCommitted() + max(available / 2, (size_t)Satori::REGION_SIZE_GRANULARITY));
+    return available;
+}
+
+// A GC reads the memory status when it starts, and the allocations until the next GC can take much more than was available then.
+// So the status is read again when the heap has committed half of what was available at the last read, or before a huge allocation
+// that would commit more than that. If the allocation would not fit below the limit, a GC that compacts and releases all free memory
+// runs before it. If the allocation would only go past the high memory threshold, such a GC runs if the heap has committed the margin
+// (1/20 of the limit) more since the last one, so that a heap that stays at the threshold does not collect every few regions.
+// Such a GC is not run when the heap has committed nothing since the last one: it would not make room either, and the retry of
+// a failed allocation would collect after the GC of the first try. (see SatoriGC::Alloc)
+void SatoriRecycler::CheckMemoryBeforeAlloc(size_t allocSize)
+{
+    if (m_heap->GetBytesCommitted() + allocSize < VolatileLoadWithoutBarrier(&m_memoryCheckAt))
+    {
+        return;
+    }
+
+    // A no-GC region has committed what its allocations need. One check at a time, the others go on.
+    if (NoGcBlocksCollections() ||
+        Interlocked::CompareExchange(&m_memoryCheckBusy, 1, 0) != 0)
+    {
+        return;
+    }
+
+    size_t total, toLimit;
+    size_t available = CheckAvailableMemory(&total, &toLimit);
+    size_t committed = m_heap->GetBytesCommitted();
+    // nothing that a GC frees can make room for more than the limit
+    bool collect = allocSize < total && committed > m_committedAfterTrim &&
+        (toLimit <= allocSize ||
+            (available <= allocSize && committed > m_committedAfterTrim + total / 20));
+
+    VolatileStore(&m_memoryCheckBusy, 0);
+    if (collect)
+    {
+        // Same as for an OS low-memory notification, a no-GC region that started meanwhile is not ended for this.
+        Collect(2, /* force */ true, /* blocking */ true, /* compact */ true, /* aggressive */ true, /* endsNoGcRegion */ false);
+    }
 }
 
 void SatoriRecycler::AdjustHeuristics()
@@ -2157,11 +2230,24 @@ void SatoriRecycler::AdjustHeuristics()
     }
 
     // limit budget to available memory
-    size_t available = GetAvailableMemory();
+    size_t total, toLimit;
+    size_t available = CheckAvailableMemory(&total, &toLimit);
+    size_t margin = total / 20;
     m_availableMemory = available;
     if (available < m_gen1Budget)
     {
-        m_gen1Budget = available;
+        // Allocating in the committed free space of the regions that were parked for reuse takes no more memory. (see DrainReusableQueue)
+        // Without that, a budget of nothing would collect after every region while that space is there.
+        m_gen1Budget = available + min(m_reusableCommittedBytes, m_gen1Budget - available);
+    }
+
+    // Closer than the margin to the high memory threshold, allocations should take the free space in the heap rather than more memory.
+    // Plan lets every region that has free space be parked for reuse then, and the next GC is a full GC, so that gen2 regions
+    // can be demoted for reuse without tracking their objects. (see TryDemote)
+    m_isMemoryLow = available < margin;
+    if (m_isMemoryLow)
+    {
+        m_nextGcIsFullGc = true;
     }
 
     // now figure if we will promote
@@ -2338,6 +2424,8 @@ void SatoriRecycler::BlockingCollectImpl()
     RunWithHelp(&SatoriRecycler::DrainDeferredSweepQueue);
     m_deferredSweepRegions->ResetAfterUnsafeDrain();
 
+    m_reusableCommittedBytes = 0;
+
     // Each shard of the reusable queue is a chain of cache misses to walk. Helpers that claim shards shorten the walk
     // when the shards are long. Otherwise waking them costs more than it saves, and this thread walks all the shards
     // at once. (see DrainUnsafeInterleaved)
@@ -2414,6 +2502,8 @@ void SatoriRecycler::BlockingCollectImpl()
     if (m_forceTrim)
     {
         m_trimmer.TrimNow();
+        m_committedAfterTrim = m_heap->GetBytesCommitted();
+        VolatileStore(&m_trimCount, m_trimCount + 1);
     }
 
     bool walkHeapForDiagnostics = m_forceBlocking && m_condemnedGeneration == max_generation &&
@@ -2519,6 +2609,7 @@ void SatoriRecycler::BlockingCollectImpl()
 
     m_prevCondemnedGeneration = m_condemnedGeneration;
     m_condemnedGeneration = 0;
+    m_heap->Allocator()->ResetWorkChunkFailure();
     m_gcState = GC_STATE_NONE;
 
     bool deferredSweep = SatoriUtil::IsConcurrentEnabled() && !m_deferredSweepRegions->IsEmpty();
@@ -5683,7 +5774,8 @@ void SatoriRecycler::Plan()
     size_t overrun = allocatedInCycle > m_prevGen1Budget ? allocatedInCycle - m_prevGen1Budget : 0;
     m_gen1OverrunPerCycle = max(overrun, (m_gen1OverrunPerCycle * 7 + overrun) / 8);
     size_t expectedGen1 = min(m_availableMemory, m_gen1Budget + m_gen1OverrunPerCycle);
-    m_reusableLimit = (int64_t)(expectedGen1 / 100 * m_reusableTargetPercent);
+    // When memory is low, any free space that the allocations can take saves memory. (see AdjustHeuristics)
+    m_reusableLimit = m_isMemoryLow ? INT64_MAX : (int64_t)(expectedGen1 / 100 * m_reusableTargetPercent);
     m_reusableLimitAtPlan = m_reusableLimit;
     m_expectedGen1 = expectedGen1;
 
@@ -7026,6 +7118,12 @@ void SatoriRecycler::UpdateRegions(SatoriShardedRegionQueue* queue, SatoriSharde
 // so parking more than the mutator can consume before then only adds to that drain.
 bool SatoriRecycler::ShouldReuse(SatoriRegion* curRegion)
 {
+    // no limit to spend when memory is low (see Plan)
+    if (VolatileLoadWithoutBarrier(&m_reusableLimit) == INT64_MAX)
+    {
+        return true;
+    }
+
     size_t freeSpace = curRegion->FreeSpaceInTopNBuckets(Satori::FREELIST_COUNT);
     return Interlocked::ExchangeAdd64(&m_reusableLimit, -(int64_t)freeSpace) > 0;
 }
@@ -7157,9 +7255,19 @@ void SatoriRecycler::DrainReusableQueue(bool claimShards)
     SatoriShardedRegionQueue::Batch ephemeralLocal(m_ephemeralRegions);
     size_t estimatedReclaim = 0;
     size_t promotionEstimate = 0;
+    size_t reusableCommitted = 0;
+    bool isMemoryLow = m_isMemoryLow;
 
     auto route = [&](SatoriRegion* curReusableRegion)
     {
+        if (isMemoryLow)
+        {
+            // what was parked and not used, and is committed (see AdjustHeuristics)
+            size_t freeSpace = curReusableRegion->FreeSpaceInTopNBuckets(Satori::FREELIST_COUNT);
+            size_t uncommitted = curReusableRegion->End() - curReusableRegion->CommittedEnd();
+            reusableCommitted += freeSpace > uncommitted ? freeSpace - uncommitted : 0;
+        }
+
         curReusableRegion->ReusableFor() = SatoriRegion::ReuseLevel::None;
         if (curReusableRegion->HasUnmarkedDemotedObjects())
         {
@@ -7219,6 +7327,11 @@ void SatoriRecycler::DrainReusableQueue(bool claimShards)
     if (promotionEstimate > 0)
     {
         Interlocked::ExchangeAdd64(&m_promotionEstimate, promotionEstimate);
+    }
+
+    if (reusableCommitted > 0)
+    {
+        Interlocked::ExchangeAdd64(&m_reusableCommittedBytes, reusableCommitted);
     }
 }
 

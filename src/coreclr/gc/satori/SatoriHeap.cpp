@@ -74,7 +74,7 @@ static void UpdateWriteBarrier(void* pageMap, void* pageByteMap, size_t highest_
     GCToEEInterface::StompWriteBarrier(&args);
 }
 
-SatoriHeap* SatoriHeap::Create()
+SatoriHeap* SatoriHeap::Create(size_t hardLimit)
 {
     const int mapSize = (1 << pageCountBits) * sizeof(SatoriPage*);
     size_t reserveSize = mapSize + offsetof(SatoriHeap, m_pageMap);
@@ -88,7 +88,8 @@ SatoriHeap* SatoriHeap::Create()
     size_t commitSize = offsetof(SatoriHeap, m_pageMap) + sizeof(SatoriPage*);
     commitSize = ALIGN_UP(commitSize, SatoriUtil::CommitGranularity());
     _ASSERTE(commitSize <= reserveSize);
-    if (!GCToOSInterface::VirtualCommit(reserved, commitSize))
+    if ((hardLimit != 0 && commitSize > hardLimit) ||
+        !GCToOSInterface::VirtualCommit(reserved, commitSize))
     {
         // failure
         GCToOSInterface::VirtualRelease(reserved, reserveSize);
@@ -99,6 +100,8 @@ SatoriHeap* SatoriHeap::Create()
     SatoriHeap::s_pageByteMap = heap->m_pageByteMap;
     heap->m_reservedMapSize = mapSize;
     heap->m_committedMapSize = commitSize - offsetof(SatoriHeap, m_pageMap);
+    heap->m_commitLock.Initialize();
+    heap->m_hardLimit = hardLimit;
     heap->m_committedBytes = commitSize;
     heap->m_trimmingBytes = 0;
     heap->m_lastCommitTs = 0;
@@ -142,11 +145,10 @@ bool SatoriHeap::CommitMoreMap(size_t currentCommittedMapSize)
         // The reservation is rounded up to commit granularity, so the last commit may go past
         // the map size, but it stays within the reservation as long as some of the map is uncommitted.
         _ASSERTE(m_committedMapSize < m_reservedMapSize);
-        if (GCToOSInterface::VirtualCommit(commitFrom, commitSize))
+        if (Commit(commitFrom, commitSize))
         {
             // we did the commit
             m_committedMapSize += commitSize;
-            IncBytesCommitted(commitSize);
             UpdateWriteBarrier(m_pageMap, s_pageByteMap, CommittedMapLength() * Satori::PAGE_SIZE_GRANULARITY - 1);
         }
     }
@@ -157,6 +159,43 @@ bool SatoriHeap::CommitMoreMap(size_t currentCommittedMapSize)
 
     // either we did commit or someone else did, otherwise this is a failure.
     return m_committedMapSize > currentCommittedMapSize;
+}
+
+bool SatoriHeap::Commit(void* address, size_t size, size_t charge)
+{
+    {
+        SatoriLockHolder holder(&m_commitLock);
+        size_t limit = m_hardLimit;
+        if (limit != 0 && VolatileLoadWithoutBarrier(&m_committedBytes) + charge > limit)
+        {
+            return false;
+        }
+
+        // interlocked, since decommits subtract without the lock
+        Interlocked::ExchangeAdd64(&m_committedBytes, charge);
+    }
+
+    if (!GCToOSInterface::VirtualCommit(address, size))
+    {
+        DecBytesCommitted(charge);
+        return false;
+    }
+
+    // Only the trimmer reads this, as a hint.
+    m_lastCommitTs = SatoriUtil::GetTimeStamp();
+    return true;
+}
+
+bool SatoriHeap::TrySetHardLimit(size_t hardLimit)
+{
+    SatoriLockHolder holder(&m_commitLock);
+    if (hardLimit != 0 && VolatileLoadWithoutBarrier(&m_committedBytes) > hardLimit)
+    {
+        return false;
+    }
+
+    VolatileStore(&m_hardLimit, hardLimit);
+    return true;
 }
 
 bool SatoriHeap::TryAddRegularPage(SatoriPage*& newPage)

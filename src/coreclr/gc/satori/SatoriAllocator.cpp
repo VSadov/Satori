@@ -90,6 +90,7 @@ bool SatoriAllocator::Initialize(SatoriHeap* heap)
 
     m_workChunkRefillLock.Initialize();
     m_workChunkRefillShard = 0;
+    m_workChunkRefillFailed = false;
 
     m_runClaimLock.Initialize();
 
@@ -1971,6 +1972,9 @@ SatoriObject* SatoriAllocator::AllocHuge(SatoriAllocationContext* context, size_
     size_t regionSize = SatoriRegion::RegionSizeForAlloc(size);
     _ASSERTE(regionSize > Satori::REGION_SIZE_GRANULARITY);
 
+    // A huge object may take more memory than is left, collect first if so.
+    m_heap->Recycler()->CheckMemoryBeforeAlloc(regionSize);
+
     // Nothing may fail once the region is published: in the conservative mode it could not be freed then, since this can run
     // while a thread scans a stack. (see SatoriPage::FreeRegion) So the work chunk that tracks a finalizable object is taken first,
     // and the claim commits the memory for the object before it publishes the region. (see SatoriPage::FormatClaimed)
@@ -2251,8 +2255,17 @@ SatoriWorkChunk* SatoriAllocator::TryGetWorkChunk()
 #endif
     SatoriWorkChunk* chunk = m_workChunks->TryPop();
 
-    while (!chunk && AddMoreWorkChunks())
+    // With no memory for a region of chunks, at the hard limit for example, every refill would search the pages for free granules
+    // again, and marking asks for a chunk for every object then. The callers can do without a chunk, so after a failure
+    // they do until a GC starts or ends. (see ResetWorkChunkFailure)
+    while (!chunk && !m_workChunkRefillFailed)
     {
+        if (!AddMoreWorkChunks())
+        {
+            m_workChunkRefillFailed = true;
+            break;
+        }
+
         chunk = m_workChunks->TryPop();
     }
 

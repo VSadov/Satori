@@ -134,6 +134,14 @@ public:
     void TryStartGC(int generation, gc_reason reason);
     bool HelpOnce(bool waitForGC = false);
     void MaybeTriggerGC(gc_reason reason);
+    void CheckMemoryBeforeAlloc(size_t allocSize);
+
+    // how many GCs have released all free memory (see BlockingCollectImpl)
+    size_t GetTrimCount()
+    {
+        return VolatileLoad(&m_trimCount);
+    }
+
     bool IsBlockingPhase();
     bool IsIncrementalRelocationPause();
     void WaitForTrimmerToStop();
@@ -559,6 +567,16 @@ private:
     size_t m_prevGen1Budget;
     size_t m_gen1OverrunPerCycle;
     size_t m_availableMemory;
+    // less than the margin was left above the high memory threshold at the last GC (see AdjustHeuristics)
+    bool m_isMemoryLow;
+    // what the heap had committed after the last GC that released all free memory, and the count of such GCs
+    size_t m_committedAfterTrim;
+    size_t m_trimCount;
+    // the commit count at which CheckMemoryBeforeAlloc reads the memory status again, and the claim of the thread that does
+    size_t m_memoryCheckAt;
+    int m_memoryCheckBusy;
+    // the committed free space in the reusable regions that the current GC drained, counted only when memory is low
+    size_t m_reusableCommittedBytes;
     size_t m_totalLimit;
 
     // Full GC notifications. (see SatoriFullGCNotification.cpp)
@@ -963,6 +981,7 @@ private:
     void PushToTenuredQueues(SatoriRegion* region);
 
     void AdjustHeuristics();
+    size_t CheckAvailableMemory(size_t* total, size_t* toLimit);
     void DeactivateAllocatingRegions();
     void RequestCollection(CollectionRequest* request, size_t requestNumber);
     void CollectForced(int generation, bool blocking, bool compact, bool aggressive, gc_reason reason);

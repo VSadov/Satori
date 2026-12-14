@@ -832,12 +832,11 @@ bool SatoriRegion::TryCommitTightTo(size_t address)
     }
 
     size_t toCommit = commitEnd - m_committed;
-    if (!GCToOSInterface::VirtualCommit((void*)m_committed, toCommit))
+    if (!m_containingPage->Heap()->Commit((void*)m_committed, toCommit))
     {
         return false;
     }
 
-    m_containingPage->Heap()->IncBytesCommitted(toCommit);
     m_committed = commitEnd;
     return true;
 }
@@ -863,9 +862,8 @@ void SatoriRegion::TryCommit()
     if (m_committed < m_end)
     {
         size_t toCommit =  m_end - m_committed;
-        if (GCToOSInterface::VirtualCommit((void*)m_committed, toCommit))
+        if (m_containingPage->Heap()->Commit((void*)m_committed, toCommit))
         {
-            m_containingPage->Heap()->IncBytesCommitted(toCommit);
             m_committed = m_end;
         }
     }
@@ -914,12 +912,11 @@ size_t SatoriRegion::AllocateDirty(size_t size, size_t* dirtyStart, size_t* dirt
         {
             size_t newComitted = SatoriUtil::CommitTarget((size_t)this, m_committed, ensureCommitted);
             size_t toCommit = newComitted - m_committed;
-            if (!GCToOSInterface::VirtualCommit((void*)m_committed, toCommit))
+            if (!m_containingPage->Heap()->Commit((void*)m_committed, toCommit))
             {
                 return 0;
             }
 
-            m_containingPage->Heap()->IncBytesCommitted(toCommit);
             m_committed = newComitted;
         }
 
