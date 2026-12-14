@@ -567,7 +567,7 @@ private:
     size_t m_prevGen1Budget;
     size_t m_gen1OverrunPerCycle;
     size_t m_availableMemory;
-    // less than the margin was left above the high memory threshold at the last GC (see AdjustHeuristics)
+    // less than the margin was left above the reserve at the last GC (see AdjustHeuristics)
     bool m_isMemoryLow;
     // what the heap had committed after the last GC that released all free memory, and the count of such GCs
     size_t m_committedAfterTrim;

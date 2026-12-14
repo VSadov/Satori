@@ -2056,7 +2056,7 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
 }
 
 // Returns the memory that is available above the reserve, and in *toLimit what is available up to the limit, and in *total the limit.
-// The reserve is what is above the high memory threshold. With a hard limit, the heap keeps the same reserve below it.
+// The reserve is the physical memory above the high memory threshold. With a hard limit, the heap also keeps a fixed part of the limit free.
 static size_t GetAvailableMemory(SatoriHeap* heap, size_t* total, size_t* toLimit)
 {
     bool isRestricted;
@@ -2089,9 +2089,12 @@ static size_t GetAvailableMemory(SatoriHeap* heap, size_t* total, size_t* toLimi
     size_t hardLimit = heap->HardLimit();
     if (hardLimit != 0)
     {
+        // The high memory threshold is about the physical memory, and does not move this. The stock GC also has fixed points
+        // below the hard limit.
+        const uint32_t hardReservePercent = 5;
         size_t committed = heap->GetBytesCommitted();
         uint64_t toHardLimit = hardLimit > committed ? hardLimit - committed : 0;
-        uint64_t hardReserve = (uint64_t)hardLimit * reservePercent / 100;
+        uint64_t hardReserve = (uint64_t)hardLimit * hardReservePercent / 100;
         limit = min(limit, (uint64_t)hardLimit);
         available = min(available, toHardLimit);
         aboveReserve = min(aboveReserve, toHardLimit > hardReserve ? toHardLimit - hardReserve : 0);
@@ -2114,8 +2117,8 @@ size_t SatoriRecycler::CheckAvailableMemory(size_t* total, size_t* toLimit)
 // A GC reads the memory status when it starts, and the allocations until the next GC can take much more than was available then.
 // So the status is read again when the heap has committed half of what was available at the last read, or before a huge allocation
 // that would commit more than that. If the allocation would not fit below the limit, a GC that compacts and releases all free memory
-// runs before it. If the allocation would only go past the high memory threshold, such a GC runs if the heap has committed the margin
-// (1/20 of the limit) more since the last one, so that a heap that stays at the threshold does not collect every few regions.
+// runs before it. If the allocation would only go into the reserve, such a GC runs if the heap has committed the margin
+// (1/20 of the limit) more since the last one, so that a heap that stays in the reserve does not collect every few regions.
 // Such a GC is not run when the heap has committed nothing since the last one: it would not make room either, and the retry of
 // a failed allocation would collect after the GC of the first try. (see SatoriGC::Alloc)
 void SatoriRecycler::CheckMemoryBeforeAlloc(size_t allocSize)
@@ -2240,7 +2243,7 @@ void SatoriRecycler::AdjustHeuristics()
         m_gen1Budget = available + min(m_reusableCommittedBytes, m_gen1Budget - available);
     }
 
-    // Closer than the margin to the high memory threshold, allocations should take the free space in the heap rather than more memory.
+    // Closer than the margin to the reserve, allocations should take the free space in the heap rather than more memory.
     // Plan lets every region that has free space be parked for reuse then, and the next GC is a full GC, so that gen2 regions
     // can be demoted for reuse without tracking their objects. (see TryDemote)
     m_isMemoryLow = available < margin;

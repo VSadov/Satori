@@ -869,7 +869,7 @@ public:
         return target;
     }
 
-    // DOTNET_GCHighMemPercent, at most 99. The memory above the threshold is kept free. (see GetAvailableMemory in SatoriRecycler.cpp)
+    // DOTNET_GCHighMemPercent, at most 99. The physical memory above the threshold is kept free. (see GetAvailableMemory in SatoriRecycler.cpp)
     // The default is the same as in the stock GC (see gc_heap::compute_memory_settings): 90, or with 80 GB or more,
     // 100 - min(10, 3 + 47 / processor count). SatoriGC::Initialize stores what this returns as the setting.
     static uint32_t HighMemoryPercent()
