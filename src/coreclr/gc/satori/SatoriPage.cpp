@@ -780,28 +780,50 @@ size_t SatoriPage::CardTableCommittedBytes()
         return min(m_initialCommit, m_firstRegion) - Start();
     }
 
+    // whole OS pages, see TryCommitCardSlices
+    size_t group = SatoriUtil::CardSliceGroupGranules();
+    _ASSERTE(GranuleCount() % group == 0);
     size_t slices = PinnedCardSliceGranules();
-    for (size_t granule = slices; granule < GranuleCount(); granule++)
+    for (size_t granule = slices; granule < GranuleCount(); granule += group)
     {
-        if ((m_commitWatermarks[granule] & Satori::WATERMARK_NO_CARDS) == 0)
+        if (SliceGroupHasCards(granule))
         {
-            slices++;
+            slices += group;
         }
     }
 
     return slices * Satori::CARD_SLICE_SIZE;
 }
 
+// Whether any granule of the group from `granule`, whose card slices share an OS page (see SatoriUtil::CardSliceGroupGranules), has its cards.
+// The page is committed, and counted once, while any of them has. A granule in use has its cards, and its WATERMARK_NO_CARDS bit is clear.
+bool SatoriPage::SliceGroupHasCards(size_t granule)
+{
+    size_t group = SatoriUtil::CardSliceGroupGranules();
+    _ASSERTE(granule % group == 0 && granule + group <= GranuleCount());
+    for (size_t g = granule; g < granule + group; g++)
+    {
+        if ((m_commitWatermarks[g] & Satori::WATERMARK_NO_CARDS) == 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // The claimer: commits the card slices of the claimed granules that do not have them, before the granules' memory is committed and
 // before the region is published, and clears their WATERMARK_NO_CARDS bits. The granules are ours.
 // A recommitted slice is zero, which is a valid state of cards (BLANK); it is set to EPHEMERAL, as the cards of a new page are, so that
 // the write barrier does not mark the cards of an ephemeral region (it marks a card only when it is BLANK).
-// With OS pages larger than a slice, the OS pages that cover the slices are committed (they may be committed already, for the
-// neighbors that share them), and only the slices of our granules are written.
+// With OS pages larger than a slice, the OS pages that cover the slices are committed, and only the slices of our granules are written.
+// A page that a neighbor's slice has committed already is not counted again: the claimers of the granules of a group check whether
+// any of them has its cards, commit, and clear their bits under the card commit lock of the heap, and only the first one counts the page.
+// The trimmer decommits only the groups whose granules are all its own, so the pages that we find committed stay so. (see DecommitCardSlices)
 // Returns false if a commit failed. The slices that were committed stay so, and their bits say it.
 bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadline, bool* budgetExpired)
 {
-    size_t osPage = GCToOSInterface::GetPageSize();
+    size_t group = SatoriUtil::CardSliceGroupGranules();
     size_t granule = first;
     while (granule < first + count)
     {
@@ -817,10 +839,6 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
             runEnd++;
         }
 
-        size_t sliceStart = Start() + granule * Satori::CARD_SLICE_SIZE;
-        size_t sliceEnd = Start() + runEnd * Satori::CARD_SLICE_SIZE;
-        size_t commitStart = ALIGN_DOWN(sliceStart, osPage);
-        size_t commitEnd = ALIGN_UP(sliceEnd, osPage);
         if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::CardSliceCommit))
         {
             _ASSERTE(budgetExpired != nullptr);
@@ -828,9 +846,39 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
             return false;
         }
 
-        if (!m_heap->Commit((void*)commitStart, commitEnd - commitStart, sliceEnd - sliceStart))
+        // the OS pages that cover the slices, those of whole groups
+        size_t groupsStart = ALIGN_DOWN(granule, group);
+        size_t groupsEnd = ALIGN_UP(runEnd, group);
+        void* commitStart = (void*)(Start() + groupsStart * Satori::CARD_SLICE_SIZE);
+        size_t commitSize = (groupsEnd - groupsStart) * Satori::CARD_SLICE_SIZE;
+        if (group == 1)
         {
-            return false;
+            // a slice per OS page, nobody else's
+            if (!m_heap->Commit(commitStart, commitSize))
+            {
+                return false;
+            }
+
+            ClearNoCards(granule, runEnd);
+        }
+        else
+        {
+            SatoriLockHolder holder(m_heap->CardCommitLock());
+            size_t charge = 0;
+            for (size_t g = groupsStart; g < groupsEnd; g += group)
+            {
+                if (!SliceGroupHasCards(g))
+                {
+                    charge += group * Satori::CARD_SLICE_SIZE;
+                }
+            }
+
+            if (charge != 0 && !m_heap->Commit(commitStart, commitSize, charge))
+            {
+                return false;
+            }
+
+            ClearNoCards(granule, runEnd);
         }
 
         for (size_t g = granule; g < runEnd; g++)
@@ -842,9 +890,6 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
             {
                 memset((void*)(Start() + g * Satori::CARD_SLICE_SIZE), Satori::CardState::EPHEMERAL, Satori::CARD_SLICE_SIZE);
             }
-
-            _ASSERTE(m_commitWatermarks[g] == Satori::WATERMARK_NO_CARDS);
-            m_commitWatermarks[g] = 0;
         }
 
         granule = runEnd;
@@ -853,12 +898,21 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
     return true;
 }
 
+void SatoriPage::ClearNoCards(size_t first, size_t end)
+{
+    for (size_t g = first; g < end; g++)
+    {
+        _ASSERTE(m_commitWatermarks[g] == Satori::WATERMARK_NO_CARDS);
+        m_commitWatermarks[g] = 0;
+    }
+}
+
 // The trimmer: decommits the card slices of the granules of a run that it has claimed and whose memory it has just decommitted, and sets
 // their WATERMARK_NO_CARDS bits. Nobody reads or writes the cards of a free granule: its card groups are blank (every scan of the cards
 // asserts that a group that is not blank belongs to a region in use), and the write barrier marks cards only of objects.
 // With OS pages larger than a slice, an OS page is decommitted only when it covers the slices of granules of this run alone: the
 // granules that share it are all free and claimed by us. Granules at the edges of the run keep their slices, and so do the granules
-// that share an OS page with the header.
+// that share an OS page with the header. The page of a group with cards was counted once, and is uncounted once. (see TryCommitCardSlices)
 void SatoriPage::DecommitCardSlices(size_t first, size_t count)
 {
     size_t group = SatoriUtil::CardSliceGroupGranules();
@@ -869,37 +923,26 @@ void SatoriPage::DecommitCardSlices(size_t first, size_t count)
         return;
     }
 
+#if _DEBUG
+    for (size_t g = low; g < high; g++)
+    {
+        _ASSERTE((m_commitWatermarks[g] & Satori::WATERMARK_UNITS_MASK) == 0);
+    }
+#endif
+
     size_t granule = low;
     while (granule < high)
     {
-        // runs of groups that have any slice to decommit
-        bool any = false;
-        for (size_t g = granule; g < granule + group; g++)
-        {
-            _ASSERTE((m_commitWatermarks[g] & Satori::WATERMARK_UNITS_MASK) == 0);
-            any |= (m_commitWatermarks[g] & Satori::WATERMARK_NO_CARDS) == 0;
-        }
-
-        if (!any)
+        // runs of groups that have their OS pages committed
+        if (!SliceGroupHasCards(granule))
         {
             granule += group;
             continue;
         }
 
         size_t runEnd = granule + group;
-        while (runEnd < high)
+        while (runEnd < high && SliceGroupHasCards(runEnd))
         {
-            bool next = false;
-            for (size_t g = runEnd; g < runEnd + group; g++)
-            {
-                next |= (m_commitWatermarks[g] & Satori::WATERMARK_NO_CARDS) == 0;
-            }
-
-            if (!next)
-            {
-                break;
-            }
-
             runEnd += group;
         }
 
@@ -907,18 +950,12 @@ void SatoriPage::DecommitCardSlices(size_t first, size_t count)
         size_t end = Start() + runEnd * Satori::CARD_SLICE_SIZE;
         if (GCToOSInterface::VirtualDecommit((void*)start, end - start))
         {
-            size_t had = 0;
             for (size_t g = granule; g < runEnd; g++)
             {
-                if ((m_commitWatermarks[g] & Satori::WATERMARK_NO_CARDS) == 0)
-                {
-                    had++;
-                }
-
                 m_commitWatermarks[g] = Satori::WATERMARK_NO_CARDS;
             }
 
-            m_heap->DecBytesCommitted(had * Satori::CARD_SLICE_SIZE);
+            m_heap->DecBytesCommitted(end - start);
         }
 
         granule = runEnd;

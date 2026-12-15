@@ -219,7 +219,8 @@ public:
 
     // Commits the memory and counts `charge` bytes of it as committed. The charge comes before the commit, so that the heap
     // does not go over its hard limit, and is undone if the commit fails. Returns false if either happens.
-    // (the card slices of granules can share an OS page, so they commit more than they count, see SatoriPage::TryCommitCardSlices)
+    // (the card slices of granules can share an OS page, and a commit of slices may cover pages that are committed and counted
+    // already, see SatoriPage::TryCommitCardSlices)
     bool Commit(void* address, size_t size, size_t charge);
 
     bool Commit(void* address, size_t size)
@@ -235,6 +236,13 @@ public:
 
     // Sets a new hard limit, unless the heap has committed more than that already. (see SatoriGC::RefreshMemoryLimit)
     bool TrySetHardLimit(size_t hardLimit);
+
+    // Where the card slices of granules share an OS page, their claimers commit and count the page under this lock,
+    // so that it is counted once. (see SatoriPage::TryCommitCardSlices)
+    SatoriLock* CardCommitLock()
+    {
+        return &m_cardCommitLock;
+    }
 
     // When memory was committed last, in GetTimeStamp() ticks. The trimmer leaves a growing heap alone.
     int64_t GetLastCommitTimeStamp()
@@ -299,6 +307,8 @@ private:
     // Commits are counted and checked against the hard limit under this lock, and the limit changes under it, so that the heap
     // never commits more than the limit. Decommits only subtract, they do not need it. Nothing else is taken while it is held.
     SatoriLock m_commitLock;
+    // Taken before the commit lock. (see CardCommitLock)
+    SatoriLock m_cardCommitLock;
     size_t m_hardLimit;
     // includes the commits in progress
     size_t m_committedBytes;

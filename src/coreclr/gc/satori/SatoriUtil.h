@@ -981,7 +981,7 @@ public:
     }
 
     // How many granules have their card slices in one OS page: 1 with 4 KB pages, 4 with 16 KB, 16 with 64 KB.
-    // Such slices are committed and decommitted together, see SatoriPage::DecommitCardSlices.
+    // Such slices are committed and decommitted together, and their page is counted once, see SatoriPage::TryCommitCardSlices.
     static size_t CardSliceGroupGranules()
     {
         return max((size_t)1, GCToOSInterface::GetPageSize() / Satori::CARD_SLICE_SIZE);

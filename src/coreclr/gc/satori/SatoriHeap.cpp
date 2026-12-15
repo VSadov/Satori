@@ -101,6 +101,7 @@ SatoriHeap* SatoriHeap::Create(size_t hardLimit)
     heap->m_reservedMapSize = mapSize;
     heap->m_committedMapSize = commitSize - offsetof(SatoriHeap, m_pageMap);
     heap->m_commitLock.Initialize();
+    heap->m_cardCommitLock.Initialize();
     heap->m_hardLimit = hardLimit;
     heap->m_committedBytes = commitSize;
     heap->m_trimmingBytes = 0;
