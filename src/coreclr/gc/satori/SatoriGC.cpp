@@ -591,16 +591,13 @@ Object* SatoriGC::Alloc(gc_alloc_context* acontext, size_t size, uint32_t flags)
     if (result == nullptr && !(flags & GC_ALLOC_IMMORTAL))
     {
         // Out of memory. Same as in the stock GC, compact and release all free memory, and try once more before giving up.
-        // The allocation may have done that already. (see CheckMemoryBeforeAlloc)
+        // The allocation may have done that already, (see CheckMemoryBeforeAlloc) and inside a no-GC region nothing is collected.
+        // (see CollectBeforeOutOfMemory)
         // Not for an object larger than the limit, nothing that a GC frees can make room for that.
         size_t hardLimit = m_heap->HardLimit();
         if (size < (hardLimit != 0 ? hardLimit : g_totalPhysicalMem))
         {
-            if (recycler->GetTrimCount() == trimCount)
-            {
-                recycler->Collect(2, /* force */ true, /* blocking */ true, /* compact */ true, /* aggressive */ true);
-            }
-
+            recycler->CollectBeforeOutOfMemory(trimCount);
             result = m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
         }
     }

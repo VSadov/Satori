@@ -126,6 +126,7 @@ public:
     // A forced collection ends a no-GC region first, unless endsNoGcRegion is false. Then it does not collect while a region blocks
     // collections or while one starts or ends, and no region starts until it has collected. (see StartNoGcRegion)
     void Collect(int generation, bool force, bool blocking, bool compact = false, bool aggressive = false, bool endsNoGcRegion = true);
+    void CollectBeforeOutOfMemory(size_t trimCount);
     int GetCondemnedGeneration();
     int GetRootScanTicket();
     size_t IncrementGen0Count();

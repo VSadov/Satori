@@ -70,6 +70,9 @@
 //  - Large and pinned objects, and small ones that the large allocator serves, are charged by their size. The bytes that are already
 //    in the allocation context of a thread at the start are not charged.
 //  - Huge objects commit their memory when they are allocated; the reserve covers only the objects that fit in a region.
+//  - An allocation within the allowances that runs out of memory, as a huge object can, throws OutOfMemoryException and the region
+//    stays: the GC before its retry does not run while a region blocks collections. (see SatoriRecycler::CollectBeforeOutOfMemory)
+//    In the stock GC, a collection for an allocation ends the region, as allocation exceeded.
 //  - With lohSize == totalSize small objects still get one pacing quantum (PACE_BUDGET); the stock GC uses its gen0 budget then.
 //  - A callback is due when an allocation would cross its threshold, or when the region ends after allocations that crossed it
 //    concurrently. The stock GC runs a callback only when an allocation finds the threshold crossed already, and abandons it otherwise.

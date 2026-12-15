@@ -1967,6 +1967,24 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
     CollectForced(generation, blocking, compact, aggressive, reason);
 }
 
+// Before an allocation that failed for lack of memory tries once more. (see SatoriGC::Alloc) Same as in the stock GC, it compacts
+// and releases all free memory, unless a GC has done that since the allocation started. (trimCount)
+// The app did not ask for this GC, so it does not end a no-GC region: while a region blocks collections, nothing is collected
+// and the allocation is likely to fail. An allocation over the allowance has ended the region already. (see CheckNoGcAllowance)
+// Unlike a low-memory request (see Collect), it waits for m_noGcLock rather than drop the GC: the holder may be starting a region,
+// or collecting for the same reason, and the allocation should not fail because of that. No region starts until it has collected.
+void SatoriRecycler::CollectBeforeOutOfMemory(size_t trimCount)
+{
+    // The caller is in the cooperative mode.
+    EnterNoGcLockCooperative();
+    if (!NoGcBlocksCollections() && GetTrimCount() == trimCount)
+    {
+        CollectForced(2, /* blocking */ true, /* compact */ true, /* aggressive */ true, gc_reason::reason_induced_aggressive);
+    }
+
+    m_noGcLock.Leave();
+}
+
 void SatoriRecycler::CollectForced(int generation, bool blocking, bool compact, bool aggressive, gc_reason reason)
 {
     size_t requestNumber = VolatileLoad(&m_gcStartSequence) + 1;
@@ -1998,7 +2016,8 @@ void SatoriRecycler::CollectForced(int generation, bool blocking, bool compact, 
         }
 
         // A blocking request retries if a region starts between this check and TryStartGC.
-        // A low-memory request holds m_noGcLock, so no region starts meanwhile. (see Collect)
+        // A low-memory request, or one before an allocation fails, holds m_noGcLock, so no region starts meanwhile.
+        // (see Collect and CollectBeforeOutOfMemory)
         if (NoGcBlocksCollections())
         {
             EnterNoGcLockCooperative();
