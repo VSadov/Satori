@@ -579,8 +579,9 @@ private:
     int m_lowMemoryUnproductiveFullGcsToSwitch;
     // the commit at which the heap gets to the reserve, as of the switch to gen1 GCs, or of the last full GC since
     size_t m_lowMemoryGen1Committed;
+    // what was available above the reserve at the last GC, not counting the free committed memory (see AdjustHeuristics)
     size_t m_availableMemory;
-    // less than the margin was left above the reserve at the last GC (see AdjustHeuristics)
+    // less than the margin was left above the reserve at the last GC, counting the free committed memory (see AdjustHeuristics)
     bool m_isMemoryLow;
     // what the heap had committed after the last GC that released all free memory, and the count of such GCs
     size_t m_committedAfterTrim;

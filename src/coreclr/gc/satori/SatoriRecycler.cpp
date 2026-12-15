@@ -2279,6 +2279,12 @@ void SatoriRecycler::AdjustHeuristics()
     size_t available = CheckAvailableMemory(&total, &toLimit);
     size_t margin = total / 20;
     m_availableMemory = available;
+    // The free granules are committed already, and the allocations take them before they commit more, so they are available too.
+    // A GC that frees much, as when a big part of the live set dies, leaves that memory committed until the trimmer releases it.
+    // The memory would look low to the GCs until then, and they would come after every few regions and leave the trimmer no time for that.
+    // (Plan and the trimmer go by what is available to commit, see GetTrimBudget)
+    size_t availableToCommit = available;
+    available += m_heap->FreeCommittedBytes();
     if (available < m_gen1Budget)
     {
         // Allocating in the committed free space of the regions that were parked for reuse takes no more memory. (see DrainReusableQueue)
@@ -2336,20 +2342,20 @@ void SatoriRecycler::AdjustHeuristics()
             else if (m_lowMemoryGen1)
             {
                 // what the full GC freed is used again before the next check
-                m_lowMemoryGen1Committed = committed + available;
+                m_lowMemoryGen1Committed = committed + availableToCommit;
             }
             else if (++m_lowMemoryUnproductiveFullGcs >= m_lowMemoryUnproductiveFullGcsToSwitch)
             {
                 m_lowMemoryGen1 = true;
                 m_lowMemoryUnproductiveFullGcs = 0;
-                m_lowMemoryGen1Committed = committed + available;
+                m_lowMemoryGen1Committed = committed + availableToCommit;
             }
         }
 
         bool checkGen2 = m_lowMemoryGen1 && committed > m_lowMemoryGen1Committed + margin / 2;
         if (checkGen2)
         {
-            m_lowMemoryGen1Committed = committed + available;
+            m_lowMemoryGen1Committed = committed + availableToCommit;
         }
 
         if (!m_lowMemoryGen1 || m_forceTrim || checkGen2)
