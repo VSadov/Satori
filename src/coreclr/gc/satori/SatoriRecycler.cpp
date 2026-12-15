@@ -300,6 +300,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_gen1Budget = MIN_GEN1_BUDGET;
     m_prevGen1Budget = MIN_GEN1_BUDGET;
     m_gen1OverrunPerCycle = 0;
+    m_lowMemoryOverrun = 0;
     m_availableMemory = 0;
     m_isMemoryLow = false;
     m_committedAfterTrim = 0;
@@ -2071,7 +2072,7 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
         return;
     }
 
-    if (m_gen1AddedSinceLastCollection > m_gen1Budget)
+    if (m_gen1AddedSinceLastCollection > Gen1BudgetAtTrigger())
     {
         generation = 1;
     }
@@ -2238,7 +2239,8 @@ void SatoriRecycler::AdjustHeuristics()
     // take max of both budgets
     newGen1Budget = max(newGen1Budget, altNewGen1Budget);
 
-    m_prevGen1Budget = m_gen1Budget;
+    // the allocation that triggered the GC that is ending, from which the overrun is counted (see Plan)
+    m_prevGen1Budget = m_gen1Budget - min(m_gen1Budget, m_lowMemoryOverrun);
 
     // smooth the budget a bit
     // TUNING: using exponential smoothing with alpha == 1/2. is it a good smooth/lag balance?
@@ -2283,10 +2285,16 @@ void SatoriRecycler::AdjustHeuristics()
     // Plan lets every region that has free space be parked for reuse then, and the next GC is a full GC, so that gen2 regions
     // can be demoted for reuse without tracking their objects. (see TryDemote)
     // The sweeping also puts smaller spans on the free lists. (see SatoriRegion::SetMinFreeListCapacity)
+    // The allocations until the next GC may take what is available and what this GC parks, which needs no more memory.
+    // The budget grows as the sweeping parks the regions (see ShouldReuse), and the next GC starts when they have taken
+    // all of it but what they allocate while it marks, so that also comes from the parked space.
     m_isMemoryLow = available < margin;
+    m_lowMemoryOverrun = 0;
     if (m_isMemoryLow)
     {
         m_nextGcIsFullGc = true;
+        m_gen1Budget = available;
+        m_lowMemoryOverrun = m_gen1OverrunPerCycle;
     }
 
     SatoriRegion::SetMinFreeListCapacity(m_isMemoryLow ? Satori::MIN_FREELIST_CAPACITY : Satori::REGULAR_MIN_FREELIST_CAPACITY);
@@ -7159,13 +7167,21 @@ void SatoriRecycler::UpdateRegions(SatoriShardedRegionQueue* queue, SatoriSharde
 // so parking more than the mutator can consume before then only adds to that drain.
 bool SatoriRecycler::ShouldReuse(SatoriRegion* curRegion)
 {
+    size_t freeSpace = curRegion->FreeSpaceInTopNBuckets(Satori::FREELIST_COUNT);
+
     // no limit to spend when memory is low (see Plan)
     if (VolatileLoadWithoutBarrier(&m_reusableLimit) == INT64_MAX)
     {
+        // the allocations may take the free space that is committed without collecting. (see AdjustHeuristics)
+        size_t uncommitted = curRegion->End() - curRegion->CommittedEnd();
+        if (freeSpace > uncommitted)
+        {
+            Interlocked::ExchangeAdd64(&m_gen1Budget, freeSpace - uncommitted);
+        }
+
         return true;
     }
 
-    size_t freeSpace = curRegion->FreeSpaceInTopNBuckets(Satori::FREELIST_COUNT);
     return Interlocked::ExchangeAdd64(&m_reusableLimit, -(int64_t)freeSpace) > 0;
 }
 

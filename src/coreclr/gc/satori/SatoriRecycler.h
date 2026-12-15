@@ -567,6 +567,9 @@ private:
     size_t m_gen1Budget;
     size_t m_prevGen1Budget;
     size_t m_gen1OverrunPerCycle;
+    // When memory is low, the budget grows with the free space that the sweeping parks, and a GC starts this much
+    // before the budget runs out. (see AdjustHeuristics and Gen1BudgetAtTrigger)
+    size_t m_lowMemoryOverrun;
     size_t m_availableMemory;
     // less than the margin was left above the reserve at the last GC (see AdjustHeuristics)
     bool m_isMemoryLow;
@@ -1147,6 +1150,17 @@ private:
     FORCEINLINE size_t Gen2DirectAllocPressure()
     {
         return m_gen2AddedSinceLastCollection * SatoriUtil::Gen2Target() / 100;
+    }
+
+    // The allocation that triggers a GC: the budget, less what the allocations take while the GC marks, when memory is low.
+    // The budget is not complete until the sweeping has parked the regions, and only then does a GC start that much earlier.
+    // (see MaybeTriggerGC and AdjustHeuristics)
+    // The full GC approach check uses it too, so that it agrees with the trigger.
+    FORCEINLINE size_t Gen1BudgetAtTrigger()
+    {
+        size_t budget = m_gen1Budget;
+        size_t overrun = VolatileLoadWithoutBarrier(&m_deferredSweepCount) == 0 ? m_lowMemoryOverrun : 0;
+        return budget > overrun ? budget - overrun : 0;
     }
 
     void ASSERT_NO_WORK();
