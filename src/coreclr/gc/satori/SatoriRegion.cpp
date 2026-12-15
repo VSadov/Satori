@@ -53,6 +53,8 @@
 
 const int SatoriRegion::MAX_LARGE_OBJ_SIZE = Satori::REGION_SIZE_GRANULARITY - Satori::MIN_FREE_SIZE - offsetof(SatoriRegion, m_firstObject);
 size_t SatoriRegion::s_minFreeListCapacity = Satori::REGULAR_MIN_FREELIST_CAPACITY;
+bool SatoriRegion::s_countDeadBytes = false;
+size_t SatoriRegion::s_deadBytes[2] = {};
 
 // Prefetch queue for traversals of thread-local object graphs (marking and escaping).
 // On Roslyn, lengths 4 and 8 performed the same, 16 and 32 were worse.
@@ -347,6 +349,7 @@ void SatoriRegion::MakeBlank()
     // assume all space reserved to allocations will be used
     // (we will revert what will be unused)
     m_occupancy = m_allocEnd - m_allocStart;
+    m_sweptOccupancy = 0;
     // this may be not 0 if we demoted without creating trackers before Gen2 gc
     // and then all objects died in Gen2, so we clear this here.
     m_demotedOccupancy = 0;
@@ -608,6 +611,38 @@ void SatoriRegion::SetMinFreeListCapacity(size_t capacity)
 {
     _ASSERTE(capacity == Satori::MIN_FREELIST_CAPACITY || capacity == Satori::REGULAR_MIN_FREELIST_CAPACITY);
     s_minFreeListCapacity = capacity;
+}
+
+void SatoriRegion::CountDeadBytes(bool count)
+{
+    s_countDeadBytes = count;
+}
+
+// The recycler takes the counts in the blocking phase, when nothing sweeps or relocates.
+void SatoriRegion::TakeDeadBytes(size_t* dead, size_t* deadInSweptObjects)
+{
+    *dead = s_deadBytes[0] + s_deadBytes[1];
+    *deadInSweptObjects = s_deadBytes[1];
+    s_deadBytes[0] = s_deadBytes[1] = 0;
+}
+
+void SatoriRegion::NoteDeadBytes(size_t occupancyBefore, size_t occupancyAfter, size_t sweptOccupancy)
+{
+    if (s_countDeadBytes && occupancyBefore > occupancyAfter)
+    {
+        size_t dead = occupancyBefore - occupancyAfter;
+        size_t deadInSweptObjects = min(dead, sweptOccupancy);
+        Interlocked::ExchangeAdd64(&s_deadBytes[1], deadInSweptObjects);
+        if (dead > deadInSweptObjects)
+        {
+            Interlocked::ExchangeAdd64(&s_deadBytes[0], dead - deadInSweptObjects);
+        }
+    }
+}
+
+size_t SatoriRegion::SweptOccupancy()
+{
+    return m_sweptOccupancy;
 }
 
 void SatoriRegion::AddFreeSpace(SatoriObject* freeObj, size_t size)
@@ -1549,6 +1584,7 @@ void SatoriRegion::SetOccupancy(size_t occupancy, int32_t objCount)
     _ASSERTE(objCount == 0 || occupancy != 0);
     _ASSERTE(occupancy <= (Size() - offsetof(SatoriRegion, m_firstObject)));
     m_occupancy = occupancy;
+    m_sweptOccupancy = occupancy;
     m_objCount = objCount;
 }
 
@@ -3893,6 +3929,10 @@ void SatoriRegion::PreSweep()
     // we will be building new free lists
     ClearFreeLists();
 
+    // see NoteDeadBytes
+    size_t occupancyBefore = m_occupancy;
+    size_t sweptOccupancy = m_sweptOccupancy;
+
     size_t occupancy = 0;
     int32_t objCount = 0;
     // relocation that spreads the region over several targets needs this, see RelocateRegionSplit.
@@ -3951,6 +3991,7 @@ void SatoriRegion::PreSweep()
     this->m_hasPinnedObjects = hasUnmovable;
     this->m_maxParseableEnd = objLimit;
     SetOccupancy(occupancy, objCount);
+    NoteDeadBytes(occupancyBefore, occupancy, sweptOccupancy);
     this->IsPreSwept() = true;
 }
 

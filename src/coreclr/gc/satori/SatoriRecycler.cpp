@@ -301,6 +301,10 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_prevGen1Budget = MIN_GEN1_BUDGET;
     m_gen1OverrunPerCycle = 0;
     m_lowMemoryOverrun = 0;
+    m_lastAllocatedInCycle = 0;
+    m_lowMemoryGen1 = false;
+    m_lowMemoryUnproductiveFullGcs = 0;
+    m_lowMemoryUnproductiveFullGcsToSwitch = 1;
     m_availableMemory = 0;
     m_isMemoryLow = false;
     m_committedAfterTrim = 0;
@@ -2288,16 +2292,64 @@ void SatoriRecycler::AdjustHeuristics()
     // The allocations until the next GC may take what is available and what this GC parks, which needs no more memory.
     // The budget grows as the sweeping parks the regions (see ShouldReuse), and the next GC starts when they have taken
     // all of it but what they allocate while it marks, so that also comes from the parked space.
+    //
+    // The full GCs are for the garbage in gen2 and for the free space in gen2 regions. When the garbage is mostly in the objects
+    // allocated since the last GC, a gen1 GC frees about as much at a fraction of the cost. A full GC that found less garbage
+    // among the objects that were alive at the last sweep than a quarter of what was allocated before it (see SatoriRegion::NoteDeadBytes)
+    // found little more than a gen1 GC would. After so many such full GCs in a row, the GCs are no longer forced to be full GCs.
+    // That ends when a gen1 GC frees less than half of what was allocated before it, and then the next switch takes twice as many
+    // such full GCs. A GC that comes soon after the one before tells little either way.
+    // An aggressive GC, which releases all free memory, is still followed by a full GC, so that its sweeping demotes the regions
+    // without tracking their objects.
+    bool wasLow = m_isMemoryLow;
+    size_t dead, deadInSweptObjects;
+    SatoriRegion::TakeDeadBytes(&dead, &deadInSweptObjects);
     m_isMemoryLow = available < margin;
     m_lowMemoryOverrun = 0;
     if (m_isMemoryLow)
     {
-        m_nextGcIsFullGc = true;
+        size_t allocated = m_lastAllocatedInCycle;
+        if (!wasLow)
+        {
+            m_lowMemoryGen1 = false;
+            m_lowMemoryUnproductiveFullGcs = 0;
+            m_lowMemoryUnproductiveFullGcsToSwitch = 1;
+        }
+        else if (allocated >= margin / 8)
+        {
+            if (m_prevCondemnedGeneration != 2)
+            {
+                if (m_lowMemoryGen1 && dead < allocated / 2)
+                {
+                    m_lowMemoryGen1 = false;
+                    m_lowMemoryUnproductiveFullGcsToSwitch = min(m_lowMemoryUnproductiveFullGcsToSwitch * 2, 64);
+                }
+            }
+            else if (!m_lowMemoryGen1)
+            {
+                if (deadInSweptObjects >= allocated / 4)
+                {
+                    m_lowMemoryUnproductiveFullGcs = 0;
+                }
+                else if (++m_lowMemoryUnproductiveFullGcs >= m_lowMemoryUnproductiveFullGcsToSwitch)
+                {
+                    m_lowMemoryGen1 = true;
+                    m_lowMemoryUnproductiveFullGcs = 0;
+                }
+            }
+        }
+
+        if (!m_lowMemoryGen1 || m_forceTrim)
+        {
+            m_nextGcIsFullGc = true;
+        }
+
         m_gen1Budget = available;
         m_lowMemoryOverrun = m_gen1OverrunPerCycle;
     }
 
     SatoriRegion::SetMinFreeListCapacity(m_isMemoryLow ? Satori::MIN_FREELIST_CAPACITY : Satori::REGULAR_MIN_FREELIST_CAPACITY);
+    SatoriRegion::CountDeadBytes(m_isMemoryLow);
 
     // now figure if we will promote
     m_promoteAllRegions = false;
@@ -5817,6 +5869,7 @@ void SatoriRecycler::Plan()
     // Gen1 allocations are accounted for by every blocking collection.
     size_t allocatedInCycle = m_gen1AddedSinceLastCollection;
     m_gen1AddedSinceLastCollection = 0;
+    m_lastAllocatedInCycle = allocatedInCycle;
 
     // The budget says when a GC is requested, not how much is allocated before it completes.
     // Include what mutators allocated past the previous budget while waiting for GcRate and concurrent marking.
@@ -6232,6 +6285,7 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
         if (liveBytes == 0)
         {
             // nothing to copy and no live references to it to update.
+            SatoriRegion::NoteDeadBytes(relocationSource->Occupancy(), 0, relocationSource->SweptOccupancy());
             FreeLogicallyEmptyRegion(relocationSource, /* hasMarks */ false);
             return;
         }
@@ -6346,6 +6400,7 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
     size_t used = dst - dstOrig;
     // we have new marks, but have not swept at this point, so could use less.
     _ASSERTE(used <= maxBytesToCopy);
+    SatoriRegion::NoteDeadBytes(relocationSource->Occupancy(), used, relocationSource->SweptOccupancy());
 
     relocationTarget->StopAllocating(dst);
 
@@ -6736,12 +6791,14 @@ bool SatoriRecycler::RelocateRegionSplit(SatoriRegion* relocationSource, size_t 
     }
     else if (objectsRelocated > 0)
     {
+        SatoriRegion::NoteDeadBytes(relocationSource->Occupancy(), copied, relocationSource->SweptOccupancy());
         relocationSource->IsRelocated() = true;
         m_relocatedRegions->Push(relocationSource);
     }
     else
     {
         // relocationSource happened to be empty
+        SatoriRegion::NoteDeadBytes(relocationSource->Occupancy(), 0, relocationSource->SweptOccupancy());
         FreeLogicallyEmptyRegion(relocationSource, /* hasMarks */ false);
     }
 

@@ -570,6 +570,13 @@ private:
     // When memory is low, the budget grows with the free space that the sweeping parks, and a GC starts this much
     // before the budget runs out. (see AdjustHeuristics and Gen1BudgetAtTrigger)
     size_t m_lowMemoryOverrun;
+    // what the allocations took between the last two GCs, which the last GC collected (see Plan)
+    size_t m_lastAllocatedInCycle;
+    // When memory is low and the full GCs find little garbage that a gen1 GC would not, the GCs are not forced to be full GCs.
+    // The full GCs that found little are counted, and so many of them in a row switch to gen1 GCs. (see AdjustHeuristics)
+    bool m_lowMemoryGen1;
+    int m_lowMemoryUnproductiveFullGcs;
+    int m_lowMemoryUnproductiveFullGcsToSwitch;
     size_t m_availableMemory;
     // less than the margin was left above the reserve at the last GC (see AdjustHeuristics)
     bool m_isMemoryLow;

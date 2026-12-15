@@ -241,6 +241,16 @@ public:
     void PreSweep();
     void FinishSweepForPreSwept();
 
+    // When memory is low, sweeping and relocation count the bytes that died in the regions since their last sweep, and, at most,
+    // how many of them were in the objects that the last sweep found alive. A gen1 GC finds those only in gen1 regions, and it finds
+    // the rest as well, since they are in the objects allocated since. (see SatoriRecycler::AdjustHeuristics)
+    // occupancyBefore is the occupancy as of the last sweep, with what was allocated since, and sweptOccupancy is the part
+    // that the last sweep found alive.
+    static void CountDeadBytes(bool count);
+    static void TakeDeadBytes(size_t* dead, size_t* deadInSweptObjects);
+    static void NoteDeadBytes(size_t occupancyBefore, size_t occupancyAfter, size_t sweptOccupancy);
+    size_t SweptOccupancy();
+
     bool IsExposed(SatoriObject** location);
     bool AnyExposed(size_t from, size_t length);
     bool CheckEscapeRange(size_t dst, size_t src, size_t len);
@@ -334,6 +344,9 @@ private:
 
     // see SetMinFreeListCapacity
     static size_t s_minFreeListCapacity;
+    // see CountDeadBytes
+    static bool s_countDeadBytes;
+    static size_t s_deadBytes[2];
 
     // unreachable finalizables wait this many to a FIFO while their memory is prefetched (see PendFinalizables)
     static const int FINALIZABLE_PREFETCH_QUEUE = 16;
@@ -449,6 +462,9 @@ private:
 
             size_t m_occupancy;
             size_t m_demotedOccupancy;
+            // The occupancy as of the last count of the live objects: a sweep, a thread-local GC, or relocation into the region.
+            // (see NoteDeadBytes)
+            size_t m_sweptOccupancy;
             // End of the current allocation window (<= m_allocEnd) when escape-tracking.
             size_t m_tlgcAllocEnd;
             // Upper bound on the end of all non-free objects in the region, bounds thread-local bitmap and index scans.

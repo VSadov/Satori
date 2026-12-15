@@ -738,6 +738,9 @@ bool SatoriRegion::Sweep()
     _ASSERTE(HasMarksSet());
     _ASSERTE(!DoNotSweep());
 
+    // see NoteDeadBytes
+    size_t occupancyBefore = m_occupancy;
+    size_t sweptOccupancy = m_sweptOccupancy;
     m_sweepsSinceLastAllocation++;
 
     size_t objLimit = Start() + Satori::REGION_SIZE_GRANULARITY;
@@ -758,6 +761,7 @@ bool SatoriRegion::Sweep()
             this->DoNotSweep() = true;
             this->m_hasPinnedObjects = false;
             SetOccupancy(0, 0);
+            NoteDeadBytes(occupancyBefore, 0, sweptOccupancy);
             return false;
         }
     }
@@ -852,6 +856,7 @@ bool SatoriRegion::Sweep()
     this->m_maxParseableEnd = objLimit;
 
     SetOccupancy(occupancy, objCount);
+    NoteDeadBytes(occupancyBefore, occupancy, sweptOccupancy);
     if (objCount !=0)
     {
         cannotRecycle = true;
