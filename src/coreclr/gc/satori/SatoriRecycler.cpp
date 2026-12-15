@@ -305,6 +305,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_lowMemoryGen1 = false;
     m_lowMemoryUnproductiveFullGcs = 0;
     m_lowMemoryUnproductiveFullGcsToSwitch = 1;
+    m_lowMemoryGen1Committed = 0;
     m_availableMemory = 0;
     m_isMemoryLow = false;
     m_committedAfterTrim = 0;
@@ -2298,7 +2299,9 @@ void SatoriRecycler::AdjustHeuristics()
     // among the objects that were alive at the last sweep than a quarter of what was allocated before it (see SatoriRegion::NoteDeadBytes)
     // found little more than a gen1 GC would. After so many such full GCs in a row, the GCs are no longer forced to be full GCs.
     // That ends when a gen1 GC frees less than half of what was allocated before it, and then the next switch takes twice as many
-    // such full GCs. A GC that comes soon after the one before tells little either way.
+    // such full GCs. It also ends when a full GC finds more garbage than that, for whatever reason it came.
+    // The garbage that gen1 GCs leave in gen2 takes more memory as it grows, so when the heap commits half of the margin
+    // into the reserve, a full GC comes to see how much there is. A GC that comes soon after the one before tells little either way.
     // An aggressive GC, which releases all free memory, is still followed by a full GC, so that its sweeping demotes the regions
     // without tracking their objects.
     bool wasLow = m_isMemoryLow;
@@ -2309,11 +2312,11 @@ void SatoriRecycler::AdjustHeuristics()
     if (m_isMemoryLow)
     {
         size_t allocated = m_lastAllocatedInCycle;
+        size_t committed = m_heap->GetBytesCommitted();
         if (!wasLow)
         {
             m_lowMemoryGen1 = false;
             m_lowMemoryUnproductiveFullGcs = 0;
-            m_lowMemoryUnproductiveFullGcsToSwitch = 1;
         }
         else if (allocated >= margin / 8)
         {
@@ -2325,21 +2328,31 @@ void SatoriRecycler::AdjustHeuristics()
                     m_lowMemoryUnproductiveFullGcsToSwitch = min(m_lowMemoryUnproductiveFullGcsToSwitch * 2, 64);
                 }
             }
-            else if (!m_lowMemoryGen1)
+            else if (deadInSweptObjects >= allocated / 4)
             {
-                if (deadInSweptObjects >= allocated / 4)
-                {
-                    m_lowMemoryUnproductiveFullGcs = 0;
-                }
-                else if (++m_lowMemoryUnproductiveFullGcs >= m_lowMemoryUnproductiveFullGcsToSwitch)
-                {
-                    m_lowMemoryGen1 = true;
-                    m_lowMemoryUnproductiveFullGcs = 0;
-                }
+                m_lowMemoryGen1 = false;
+                m_lowMemoryUnproductiveFullGcs = 0;
+            }
+            else if (m_lowMemoryGen1)
+            {
+                // what the full GC freed is used again before the next check
+                m_lowMemoryGen1Committed = committed + available;
+            }
+            else if (++m_lowMemoryUnproductiveFullGcs >= m_lowMemoryUnproductiveFullGcsToSwitch)
+            {
+                m_lowMemoryGen1 = true;
+                m_lowMemoryUnproductiveFullGcs = 0;
+                m_lowMemoryGen1Committed = committed + available;
             }
         }
 
-        if (!m_lowMemoryGen1 || m_forceTrim)
+        bool checkGen2 = m_lowMemoryGen1 && committed > m_lowMemoryGen1Committed + margin / 2;
+        if (checkGen2)
+        {
+            m_lowMemoryGen1Committed = committed + available;
+        }
+
+        if (!m_lowMemoryGen1 || m_forceTrim || checkGen2)
         {
             m_nextGcIsFullGc = true;
         }
