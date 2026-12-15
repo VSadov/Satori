@@ -995,6 +995,7 @@ public:
     // (a commit call costs more when many threads make it at once)
     // Regions are aligned to 2 MB, so the target is never past the end of the region.
     // Every step is a multiple of the commit granularity, so the commit of a region stays a whole number of watermark units.
+    // Near the hard limit, an allocation that the step does not fit commits only what it needs. (see SatoriRegion::AllocateDirty)
     static size_t CommitTarget(size_t regionStart, size_t committed, size_t ensureCommitted)
     {
         _ASSERTE(committed >= regionStart);

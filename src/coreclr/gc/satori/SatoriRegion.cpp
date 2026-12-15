@@ -953,10 +953,18 @@ size_t SatoriRegion::AllocateDirty(size_t size, size_t* dirtyStart, size_t* dirt
         if (ensureCommitted > m_committed)
         {
             size_t newComitted = SatoriUtil::CommitTarget((size_t)this, m_committed, ensureCommitted);
-            size_t toCommit = newComitted - m_committed;
-            if (!m_containingPage->Heap()->Commit((void*)m_committed, toCommit))
+            if (!m_containingPage->Heap()->Commit((void*)m_committed, newComitted - m_committed))
             {
-                return 0;
+                // Near the hard limit, the step may not fit when what the chunk needs does. Then commit only that.
+                // The step is a multiple of the commit granularity, so this is never more than the step.
+                size_t minCommitted = ALIGN_UP(ensureCommitted, SatoriUtil::CommitGranularity());
+                if (minCommitted == newComitted ||
+                    !m_containingPage->Heap()->Commit((void*)m_committed, minCommitted - m_committed))
+                {
+                    return 0;
+                }
+
+                newComitted = minCommitted;
             }
 
             m_committed = newComitted;
