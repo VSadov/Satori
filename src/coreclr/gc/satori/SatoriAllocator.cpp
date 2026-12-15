@@ -1711,6 +1711,10 @@ void SatoriAllocator::TryGetRegularRegion(SatoriRegion*& region, size_t size)
     }
 
     region = m_heap->Recycler()->TryGetReusable(minFree);
+    if (region == nullptr)
+    {
+        region = m_heap->Recycler()->TryGetReusableAfterSweep(minFree);
+    }
 
     if (region == nullptr)
     {

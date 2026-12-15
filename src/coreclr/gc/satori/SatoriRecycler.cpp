@@ -630,6 +630,37 @@ SatoriRegion* SatoriRecycler::TryGetReusable(size_t minFree)
     return reusable;
 }
 
+// When memory is low, a thread that finds no reusable region sweeps the regions that the last GC left to sweep, until one of them
+// is parked for reuse, rather than take a free granule. A GC that does not relocate leaves the sweeping to after the pause, and the
+// reusable queue is empty until the sweeping parks regions in it. Every thread that allocates then would take a new region, and the new
+// regions stay in the heap, so with each GC the heap would grow toward the limit while the parked space goes unused. (see KeepRegion)
+// The reuse candidates are swept first (see UpdateRegionsWorker), and when memory is low every one of them is parked, so this usually
+// sweeps one region. The sweeps are bounded, so that an allocation that no parked region can serve does not wait for the whole sweep.
+// User threads already sweep the deferred regions when they help. (see HelpOnce)
+SatoriRegion* SatoriRecycler::TryGetReusableAfterSweep(size_t minFree)
+{
+    if (!VolatileLoadWithoutBarrier(&m_isMemoryLow))
+    {
+        return nullptr;
+    }
+
+    const int MAX_SWEEPS = 16;
+    SatoriRegion* curRegion;
+    for (int i = 0; i < MAX_SWEEPS && (curRegion = m_deferredSweepRegions->TryPop()); i++)
+    {
+        SweepAndReturnRegion(curRegion);
+        Interlocked::Decrement(&m_deferredSweepCount);
+
+        SatoriRegion* reusable = TryGetReusable(minFree);
+        if (reusable)
+        {
+            return reusable;
+        }
+    }
+
+    return nullptr;
+}
+
 // Takes a reusable region for a large or pinned allocation of minFree bytes.
 // A region with free space in the top bucket is preferred as it is likely to serve more such allocations.
 // Otherwise any reusable region that fits is still better than a new region. Without the fallback a steady
@@ -647,6 +678,11 @@ SatoriRegion* SatoriRecycler::TryGetReusableForLarge(size_t minFree)
     if (reusable == nullptr)
     {
         reusable = TryGetReusable(minFree);
+    }
+
+    if (reusable == nullptr)
+    {
+        reusable = TryGetReusableAfterSweep(minFree);
     }
 
     _ASSERTE(reusable == nullptr || reusable->Occupancy() < Satori::REGION_SIZE_GRANULARITY);
