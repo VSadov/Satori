@@ -2159,10 +2159,13 @@ size_t SatoriRecycler::CheckAvailableMemory(size_t* total, size_t* toLimit)
 // A GC reads the memory status when it starts, and the allocations until the next GC can take much more than was available then.
 // So the status is read again when the heap has committed half of what was available at the last read, or before a huge allocation
 // that would commit more than that. If the allocation would not fit below the limit, a GC that compacts and releases all free memory
-// runs before it. If the allocation would only go into the reserve, such a GC runs if the heap has committed the margin
-// (1/20 of the limit) more since the last one, so that a heap that stays in the reserve does not collect every few regions.
-// Such a GC is not run when the heap has committed nothing since the last one: it would not make room either, and the retry of
-// a failed allocation would collect after the GC of the first try. (see SatoriGC::Alloc)
+// runs before it. Such a GC is not run when the heap has committed nothing since the last one: it would not make room either, and
+// the retry of a failed allocation would collect after the GC of the first try. (see SatoriGC::Alloc)
+// If the allocation would only go into the reserve, a GC starts, unless the last one found the memory low already: the GCs at low
+// memory come as the allocations take what is available and what the GCs park, and the trimmer releases the free memory that
+// they do not need. (see AdjustHeuristics) A GC that released all free memory here would only have the heap commit it again,
+// and a heap that stays in the reserve would do that over and over. The stock GC also releases the free memory at a pace,
+// and (Server GC) all of it at once only before an allocation fails, or when the OS says that the memory is low.
 void SatoriRecycler::CheckMemoryBeforeAlloc(size_t allocSize)
 {
     if (m_heap->GetBytesCommitted() + allocSize < VolatileLoadWithoutBarrier(&m_memoryCheckAt))
@@ -2181,15 +2184,19 @@ void SatoriRecycler::CheckMemoryBeforeAlloc(size_t allocSize)
     size_t available = CheckAvailableMemory(&total, &toLimit);
     size_t committed = m_heap->GetBytesCommitted();
     // nothing that a GC frees can make room for more than the limit
-    bool collect = allocSize < total && committed > m_committedAfterTrim &&
-        (toLimit <= allocSize ||
-            (available <= allocSize && committed > m_committedAfterTrim + total / 20));
+    bool canFit = allocSize < total;
+    bool collect = canFit && committed > m_committedAfterTrim && toLimit <= allocSize;
+    bool startGC = canFit && !collect && available <= allocSize && !VolatileLoadWithoutBarrier(&m_isMemoryLow);
 
     VolatileStore(&m_memoryCheckBusy, 0);
     if (collect)
     {
         // Same as for an OS low-memory notification, a no-GC region that started meanwhile is not ended for this.
         Collect(2, /* force */ true, /* blocking */ true, /* compact */ true, /* aggressive */ true, /* endsNoGcRegion */ false);
+    }
+    else if (startGC)
+    {
+        TryStartGC(1, gc_reason::reason_lowmemory);
     }
 }
 
