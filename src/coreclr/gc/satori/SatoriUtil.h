@@ -215,12 +215,15 @@ namespace Satori
     static const int LARGE_OBJECT_THRESHOLD = 32 * 1024;
 
     // freelist bucket contais items that fit at least 1 << (i + min_bits)
-    // min freelist capacity is 512.
+    // min freelist capacity is 256, but the spans below 512 go on the free lists only when memory is low.
+    // (see SatoriRegion::AddFreeSpace)
     // NB: allocation contexts refill from such small spans too. A refill sets up a frame for the helper call,
     //     but using the small spans keeps the working set lower.
-    static const int MIN_FREELIST_CAPACITY_BITS = 9;
+    static const int MIN_FREELIST_CAPACITY_BITS = 8;
     static const size_t MIN_FREELIST_CAPACITY = 1 << MIN_FREELIST_CAPACITY_BITS;
     static const int FREELIST_COUNT = Satori::REGION_BITS - MIN_FREELIST_CAPACITY_BITS;
+    // the smallest capacity that goes on the free lists when memory is not low.
+    static const size_t REGULAR_MIN_FREELIST_CAPACITY = 2 * MIN_FREELIST_CAPACITY;
 
     // large bucket size is 32K+ - so that any small obj would fit
     static const int LARGE_BUCKETS = 6;

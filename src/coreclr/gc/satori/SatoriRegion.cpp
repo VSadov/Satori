@@ -52,6 +52,7 @@
 #include "SatoriWorkChunk.h"
 
 const int SatoriRegion::MAX_LARGE_OBJ_SIZE = Satori::REGION_SIZE_GRANULARITY - Satori::MIN_FREE_SIZE - offsetof(SatoriRegion, m_firstObject);
+size_t SatoriRegion::s_minFreeListCapacity = Satori::REGULAR_MIN_FREELIST_CAPACITY;
 
 // Prefetch queue for traversals of thread-local object graphs (marking and escaping).
 // On Roslyn, lengths 4 and 8 performed the same, 16 and 32 were worse.
@@ -603,6 +604,12 @@ void SatoriRegion::StopAllocating()
     StopAllocating(m_allocStart);
 }
 
+void SatoriRegion::SetMinFreeListCapacity(size_t capacity)
+{
+    _ASSERTE(capacity == Satori::MIN_FREELIST_CAPACITY || capacity == Satori::REGULAR_MIN_FREELIST_CAPACITY);
+    s_minFreeListCapacity = capacity;
+}
+
 void SatoriRegion::AddFreeSpace(SatoriObject* freeObj, size_t size)
 {
     _ASSERTE(freeObj->Size() == size);
@@ -610,7 +617,7 @@ void SatoriRegion::AddFreeSpace(SatoriObject* freeObj, size_t size)
     // capacity is smaller than size to make sure the span can always be made parseable
     // after allocating objects in it.
     size_t capacity = size - Satori::MIN_FREE_SIZE;
-    if (capacity < Satori::MIN_FREELIST_CAPACITY)
+    if (capacity < s_minFreeListCapacity)
     {
         return;
     }
@@ -650,7 +657,7 @@ void SatoriRegion::ReturnFreeSpace(SatoriObject* freeObj, size_t size)
     // capacity is smaller than size to make sure the span can always be made parseable
     // after allocating objects in it.
     size_t capacity = size - Satori::MIN_FREE_SIZE;
-    if (capacity < Satori::MIN_FREELIST_CAPACITY)
+    if (capacity < s_minFreeListCapacity)
     {
         return;
     }

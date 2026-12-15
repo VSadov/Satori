@@ -2282,11 +2282,14 @@ void SatoriRecycler::AdjustHeuristics()
     // Closer than the margin to the reserve, allocations should take the free space in the heap rather than more memory.
     // Plan lets every region that has free space be parked for reuse then, and the next GC is a full GC, so that gen2 regions
     // can be demoted for reuse without tracking their objects. (see TryDemote)
+    // The sweeping also puts smaller spans on the free lists. (see SatoriRegion::SetMinFreeListCapacity)
     m_isMemoryLow = available < margin;
     if (m_isMemoryLow)
     {
         m_nextGcIsFullGc = true;
     }
+
+    SatoriRegion::SetMinFreeListCapacity(m_isMemoryLow ? Satori::MIN_FREELIST_CAPACITY : Satori::REGULAR_MIN_FREELIST_CAPACITY);
 
     // now figure if we will promote
     m_promoteAllRegions = false;
