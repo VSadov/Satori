@@ -131,7 +131,8 @@ public:
     size_t IncrementGen0Count();
     int64_t GetCollectionCount(int gen);
 
-    void TryStartGC(int generation, gc_reason reason);
+    // Returns true if it started a concurrent GC. A blocking GC that it starts is done when it returns.
+    bool TryStartGC(int generation, gc_reason reason);
     bool HelpOnce(bool waitForGC = false);
     void MaybeTriggerGC(gc_reason reason);
     void CheckMemoryBeforeAlloc(size_t allocSize);

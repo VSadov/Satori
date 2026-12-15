@@ -913,7 +913,7 @@ bool SatoriRecycler::ShouldDoConcurrent(int generation)
     return true;
 }
 
-void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
+bool SatoriRecycler::TryStartGC(int generation, gc_reason reason)
 {
     // A no-GC region closes admission here, before the CAS below, so m_gcState stays GC_STATE_NONE while a region blocks collections.
     // That holds because every GC starts on a thread in the cooperative mode, and nothing between this check and the CAS may poll
@@ -922,7 +922,7 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
     // An acquire: pairs with the final Exchange in TearDownNoGcRegion, before reading collection requests below.
     if (m_gcState != GC_STATE_NONE || BlocksCollections(VolatileLoad(&m_noGcState)))
     {
-        return;
+        return false;
     }
 
     size_t blockingGen1Requests = VolatileLoad(&m_blockingRequests[0].m_requested);
@@ -1035,8 +1035,13 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
         if (newState == GC_STATE_BLOCKING)
         {
             BlockingCollect();
+            return false;
         }
+
+        return true;
     }
+
+    return false;
 }
 
 bool IsWorkerThread()
@@ -2196,7 +2201,13 @@ void SatoriRecycler::CheckMemoryBeforeAlloc(size_t allocSize)
     }
     else if (startGC)
     {
-        TryStartGC(1, gc_reason::reason_lowmemory);
+        // A huge allocation helps before it checks the memory, and nothing after. If the app allocates nothing more,
+        // a concurrent GC that starts here gets no help unless a worker is invited to run it.
+        // NB: not MaybeAskForHelp - the workers that are leaving the last GC may still count as active.
+        if (TryStartGC(1, gc_reason::reason_lowmemory))
+        {
+            AskForHelp();
+        }
     }
 }
 
