@@ -2320,8 +2320,13 @@ void SatoriRecycler::AdjustHeuristics()
     // A GC that frees much, as when a big part of the live set dies, leaves that memory committed until the trimmer releases it.
     // The memory would look low to the GCs until then, and they would come after every few regions and leave the trimmer no time for that.
     // (Plan and the trimmer go by what is available to commit, see GetTrimBudget)
+    // Counting them walks the free granules of every page, and can only turn the checks below false, so it is skipped when they are false already.
     size_t availableToCommit = available;
-    available += m_heap->FreeCommittedBytes();
+    if (available < max(m_gen1Budget, margin))
+    {
+        available += m_heap->FreeCommittedBytes();
+    }
+
     if (available < m_gen1Budget)
     {
         // Allocating in the committed free space of the regions that were parked for reuse takes no more memory. (see DrainReusableQueue)
