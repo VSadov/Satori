@@ -510,16 +510,14 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             }
 
             // Acknowledge any pending wake; claim the gate immediately if signaled, or re-enter spinning.
+            // NB: this is a CAS even when there is nothing to acknowledge. The gate was closed as we woke up, but that store
+            //     may become visible only after we read the state, and a wake that the read missed could open the gate before.
+            //     Without acknowledging that wake, WOKEN would stay set with the gate closed, and invites would wake nobody.
+            //     The CAS makes our store visible before it, and fails if the state changed since the read.
             state = VolatileLoad(&recycler->m_workerState);
             for (;;)
             {
                 _ASSERTE(WorkerAvailable(state) >= 1);
-                if (!(state & (WORKER_STATE_SIGNALED | WORKER_STATE_WOKEN)))
-                {
-                    recycler->AdjustWorkerState(WORKER_ONE_SPINNER);
-                    break;
-                }
-
                 bool claim = (state & WORKER_STATE_SIGNALED) != 0;
                 size_t next = (state & ~(WORKER_STATE_WOKEN | WORKER_STATE_SIGNALED)) +
                     (claim ? WORKER_ONE_ACTIVE : WORKER_ONE_SPINNER);
