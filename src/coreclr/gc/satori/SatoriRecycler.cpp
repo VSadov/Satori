@@ -388,8 +388,8 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
     for (;;)
     {
-        // NB: the reads of the state in this loop need no acquire. They only seed the interlocked updates, which fail if the
-        //     state has changed since the read, and which order what the worker does after them.
+        // NB: the reads of the state in this loop, except the one after a timed out wait, need no acquire. They only seed the
+        //     interlocked updates, which fail if the state has changed since the read, and which order what the worker does after them.
         size_t state = VolatileLoadWithoutBarrier(&recycler->m_workerState);
         while (state & WORKER_STATE_SIGNALED)
         {
@@ -481,8 +481,11 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             {
                 // We timed out without consuming a wake. If an invite is pending and no other worker is available
                 // to take it (within MaxWorkers), claim it instead of retiring; otherwise unregister and exit.
+                // NB: this read is an acquire. MaxWorkers depends on the GC phase, which the GC sets before it invites, and the
+                //     update below checks only the state. A worker that saw the invite with an older phase could retire under
+                //     the old limit, and the invite would wait for another one.
                 int maxWorkers = -1;
-                state = VolatileLoadWithoutBarrier(&recycler->m_workerState);
+                state = VolatileLoad(&recycler->m_workerState);
                 for (;;)
                 {
                     _ASSERTE(WorkerAvailable(state) >= 1);
