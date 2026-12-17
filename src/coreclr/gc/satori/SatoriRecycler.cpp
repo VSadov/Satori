@@ -911,7 +911,7 @@ bool SatoriRecycler::ShouldDoConcurrent(int generation)
     return true;
 }
 
-bool SatoriRecycler::TryStartGC(int generation, gc_reason reason)
+bool SatoriRecycler::TryStartGC(int generation, gc_reason reason, size_t gen1Trigger)
 {
     // A no-GC region closes admission here, before the CAS below, so m_gcState stays GC_STATE_NONE while a region blocks collections.
     // That holds because every GC starts on a thread in the cooperative mode, and nothing between this check and the CAS may poll
@@ -948,6 +948,10 @@ bool SatoriRecycler::TryStartGC(int generation, gc_reason reason)
     {
         VolatileStore(&m_gcStartSequence, m_gcStartSequence + 1);
         m_heap->Allocator()->ResetWorkChunkFailure();
+
+        // Plan counts the allocations past the threshold that was in force at the start. It cannot be worked out later:
+        // when memory is low, the threshold moves when the sweeping finishes and as it parks regions. (see Gen1BudgetAtTrigger)
+        m_prevGen1Budget = gen1Trigger != SIZE_MAX ? gen1Trigger : Gen1BudgetAtTrigger();
 
         CollectionRequest& gen1Request = m_compactionRequests[0];
         CollectionRequest& gen2Request = m_compactionRequests[1];
@@ -2099,7 +2103,8 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
         return;
     }
 
-    if (m_gen1AddedSinceLastCollection > Gen1BudgetAtTrigger())
+    size_t gen1Trigger = Gen1BudgetAtTrigger();
+    if (m_gen1AddedSinceLastCollection > gen1Trigger)
     {
         generation = 1;
     }
@@ -2113,7 +2118,7 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
 
     if (generation != 0)
     {
-        TryStartGC(generation, reason);
+        TryStartGC(generation, reason, gen1Trigger);
     }
 
     HelpOnce();
@@ -2278,9 +2283,6 @@ void SatoriRecycler::AdjustHeuristics()
 
     // take max of both budgets
     newGen1Budget = max(newGen1Budget, altNewGen1Budget);
-
-    // the allocation that triggered the GC that is ending, from which the overrun is counted (see Plan)
-    m_prevGen1Budget = m_gen1Budget - min(m_gen1Budget, m_lowMemoryOverrun);
 
     // smooth the budget a bit
     // TUNING: using exponential smoothing with alpha == 1/2. is it a good smooth/lag balance?

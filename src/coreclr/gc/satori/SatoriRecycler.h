@@ -133,7 +133,8 @@ public:
     int64_t GetCollectionCount(int gen);
 
     // Returns true if it started a concurrent GC. A blocking GC that it starts is done when it returns.
-    bool TryStartGC(int generation, gc_reason reason);
+    // gen1Trigger is the allocation at which the budget starts a GC, as the caller compared it, or SIZE_MAX to read it here.
+    bool TryStartGC(int generation, gc_reason reason, size_t gen1Trigger = SIZE_MAX);
     bool HelpOnce(bool waitForGC = false);
     void MaybeTriggerGC(gc_reason reason);
     void CheckMemoryBeforeAlloc(size_t allocSize);
@@ -567,6 +568,7 @@ private:
     int m_percentTimeInGcSinceLastGc;
 
     size_t m_gen1Budget;
+    // the allocation at which the budget would start a GC, as of when the current GC started (see TryStartGC and Plan)
     size_t m_prevGen1Budget;
     size_t m_gen1OverrunPerCycle;
     // When memory is low, the budget grows with the free space that the sweeping parks, and a GC starts this much
