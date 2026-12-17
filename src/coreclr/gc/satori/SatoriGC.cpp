@@ -1061,21 +1061,26 @@ int SatoriGC::RefreshMemoryLimit()
     uint64_t totalPhysicalMem = SatoriUtil::PhysicalMemoryLimit(&isRestricted);
 
     GCConfig::RefreshHeapHardLimitSettings();
+    refresh_memory_limit_status status = refresh_success;
     size_t hardLimit;
     if (!ComputeHardLimit(totalPhysicalMem, isRestricted, &hardLimit))
     {
-        return refresh_hard_limit_invalid;
+        status = refresh_hard_limit_invalid;
     }
-
-    if (!m_heap->TrySetHardLimit(hardLimit))
+    else if (!m_heap->TrySetHardLimit(hardLimit))
     {
-        return refresh_hard_limit_too_low;
+        status = refresh_hard_limit_too_low;
+    }
+    else
+    {
+        g_totalPhysicalMem = totalPhysicalMem;
+        g_isRestrictedPhysicalMem = isRestricted;
+        m_heap->Recycler()->InvalidateMemoryCheck();
     }
 
-    g_totalPhysicalMem = totalPhysicalMem;
-    g_isRestrictedPhysicalMem = isRestricted;
-    m_heap->Recycler()->InvalidateMemoryCheck();
-    return refresh_success;
+    // what GC.GetConfigurationVariables reports: the limit in force, also when the new settings are rejected. (see Initialize)
+    GCConfig::SetGCHeapHardLimit((int64_t)m_heap->HardLimit());
+    return (int)status;
 }
 
 enable_no_gc_region_callback_status SatoriGC::EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold)

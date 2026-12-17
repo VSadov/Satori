@@ -8,7 +8,7 @@ using Xunit;
 
 // GC.RefreshMemoryLimit changes the heap hard limit while other threads allocate up to it.
 // An accepted limit is reported, and the heap has not committed more than it.
-// A limit below what the heap has committed is rejected, and the old limit stays.
+// A limit below what the heap has committed is rejected, and the old limit stays and is what the configuration reports.
 public static class HardLimitRefresh
 {
     private const ulong MiB = 1024 * 1024;
@@ -34,6 +34,7 @@ public static class HardLimitRefresh
         AppContext.SetData("GCHeapHardLimit", 1ul);
         Assert.Throws<InvalidOperationException>(() => GC.RefreshMemoryLimit());
         Assert.Equal((long)(256 * MiB), GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        Assert.Equal((long)(256 * MiB), (long)GC.GetConfigurationVariables()["GCHeapHardLimit"]);
 
         Thread[] threads = new Thread[WorkerCount];
         for (int i = 0; i < threads.Length; i++)
