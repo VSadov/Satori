@@ -1068,6 +1068,7 @@ int SatoriGC::RefreshMemoryLimit()
 
     g_totalPhysicalMem = totalPhysicalMem;
     g_isRestrictedPhysicalMem = isRestricted;
+    m_heap->Recycler()->InvalidateMemoryCheck();
     return refresh_success;
 }
 

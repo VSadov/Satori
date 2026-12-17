@@ -139,6 +139,12 @@ public:
     void MaybeTriggerGC(gc_reason reason);
     void CheckMemoryBeforeAlloc(size_t allocSize);
 
+    // A new limit moves the reserve, so the next allocation reads the memory status again. (see CheckMemoryBeforeAlloc)
+    void InvalidateMemoryCheck()
+    {
+        VolatileStore(&m_memoryCheckAt, (size_t)0);
+    }
+
     // how many GCs have released all free memory (see BlockingCollectImpl)
     size_t GetTrimCount()
     {

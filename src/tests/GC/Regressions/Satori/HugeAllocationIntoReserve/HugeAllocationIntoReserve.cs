@@ -29,6 +29,12 @@ public static class HugeAllocationIntoReserve
         }
 
         GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+        AfterCollection();
+        AfterLimitDrop();
+    }
+
+    private static void AfterCollection()
+    {
         AppContext.SetData("GCHeapHardLimit", (ulong)Limit);
         GC.RefreshMemoryLimit();
         Assert.Equal(Limit, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
@@ -39,6 +45,30 @@ public static class HugeAllocationIntoReserve
         WaitForCollection(GC.CollectionCount(1), timeoutMs: 1);
         Thread.Sleep(500);
 
+        AllocateIntoReserve();
+    }
+
+    // The heap reads the memory status again when it has committed half of what was available at the last read. A lower limit
+    // does not wait for that, and a huge allocation into the new reserve starts a GC without a GC after the refresh.
+    private static void AfterLimitDrop()
+    {
+        // An aggressive GC releases the memory of the huge object before, and the GC after it reads the memory status
+        // when there is plenty of room below the limit.
+        AppContext.SetData("GCHeapHardLimit", (ulong)(4 * Limit));
+        GC.RefreshMemoryLimit();
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        GC.Collect();
+        Thread.Sleep(500);
+
+        AppContext.SetData("GCHeapHardLimit", (ulong)Limit);
+        GC.RefreshMemoryLimit();
+        Assert.Equal(Limit, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+
+        AllocateIntoReserve();
+    }
+
+    private static void AllocateIntoReserve()
+    {
         long committed = GC.GetGCMemoryInfo().TotalCommittedBytes;
         Assert.True(committed < Limit / 2, $"{committed} bytes committed before the huge allocation");
 
