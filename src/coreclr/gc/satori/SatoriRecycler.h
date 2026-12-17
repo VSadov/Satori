@@ -138,6 +138,7 @@ public:
     bool HelpOnce(bool waitForGC = false);
     void MaybeTriggerGC(gc_reason reason);
     void CheckMemoryBeforeAlloc(size_t allocSize);
+    bool IsMemoryCheckDue(size_t allocSize);
 
     // A new limit moves the reserve, so the next allocation reads the memory status again. (see CheckMemoryBeforeAlloc)
     void InvalidateMemoryCheck()

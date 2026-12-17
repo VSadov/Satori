@@ -231,6 +231,7 @@ private:
     SatoriRegion* TryClaimRegion(size_t granules, bool longLived, size_t commitSize, bool& outOfMemory);
     size_t TryClaimInPage(SatoriPage* page, size_t granules, bool longLived);
     SatoriRegion* TryClaimWarmRegion(size_t granules, bool longLived, size_t commitSize);
+    SatoriPage* TryClaimWarmRun(size_t granules, bool longLived, size_t* first);
     SatoriRegion* TryGetCachedRegion();
     bool TryCacheRegion(SatoriRegion* region);
     void FreeToBitmap(SatoriRegion* region);

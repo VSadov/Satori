@@ -2183,9 +2183,16 @@ size_t SatoriRecycler::CheckAvailableMemory(size_t* total, size_t* toLimit)
     return available;
 }
 
+// Whether CheckMemoryBeforeAlloc reads the memory status before an allocation of this size.
+bool SatoriRecycler::IsMemoryCheckDue(size_t allocSize)
+{
+    return m_heap->GetBytesCommitted() + allocSize >= VolatileLoadWithoutBarrier(&m_memoryCheckAt);
+}
+
 // A GC reads the memory status when it starts, and the allocations until the next GC can take much more than was available then.
 // So the status is read again when the heap has committed half of what was available at the last read, or before a huge allocation
-// that would commit more than that, or after the limit changes. (see SatoriGC::RefreshMemoryLimit)
+// that would commit more than that, or after the limit changes. (see SatoriGC::RefreshMemoryLimit) A huge allocation that a free run
+// committed in full can take commits nothing, and does not check. (see SatoriAllocator::AllocHuge)
 // If the allocation would not fit below the limit, a GC that compacts and releases all free memory
 // runs before it. Such a GC is not run when the heap has committed nothing since the last one: it would not make room either, and
 // the retry of a failed allocation would collect after the GC of the first try. (see SatoriGC::Alloc)
@@ -2196,7 +2203,7 @@ size_t SatoriRecycler::CheckAvailableMemory(size_t* total, size_t* toLimit)
 // and (Server GC) all of it at once only before an allocation fails, or when the OS says that the memory is low.
 void SatoriRecycler::CheckMemoryBeforeAlloc(size_t allocSize)
 {
-    if (m_heap->GetBytesCommitted() + allocSize < VolatileLoadWithoutBarrier(&m_memoryCheckAt))
+    if (!IsMemoryCheckDue(allocSize))
     {
         return;
     }
