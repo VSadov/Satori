@@ -312,6 +312,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_trimCount = 0;
     m_memoryCheckAt = 0;
     m_memoryCheckBusy = 0;
+    m_memoryLimitChanges = 0;
     m_reusableCommittedBytes = 0;
     m_reusableTargetPercent = SatoriUtil::ReusableTarget();
     m_reusableLimit = 0;
@@ -2182,8 +2183,20 @@ static size_t GetAvailableMemory(SatoriHeap* heap, size_t* total, size_t* toLimi
 // Returns the memory available above the reserve, and in *total the limit, and in *toLimit what is available up to the limit.
 size_t SatoriRecycler::CheckAvailableMemory(size_t* total, size_t* toLimit)
 {
+    // The limit can change while this reads it. The change makes the check due, and what is set here for the old limit must not
+    // put it off again. The count goes up after the limit changes, so if it is the same after the store below, the store came
+    // before the change made the check due, or the limit read here is the new one. (see InvalidateMemoryCheck)
+    size_t limitChanges = VolatileLoad(&m_memoryLimitChanges);
     size_t available = GetAvailableMemory(m_heap, total, toLimit);
     VolatileStore(&m_memoryCheckAt, m_heap->GetBytesCommitted() + max(available / 2, (size_t)Satori::REGION_SIZE_GRANULARITY));
+
+    // the store before the read
+    MemoryBarrier();
+    if (VolatileLoadWithoutBarrier(&m_memoryLimitChanges) != limitChanges)
+    {
+        VolatileStore(&m_memoryCheckAt, (size_t)0);
+    }
+
     return available;
 }
 

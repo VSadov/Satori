@@ -141,8 +141,12 @@ public:
     bool IsMemoryCheckDue(size_t allocSize);
 
     // A new limit moves the reserve, so the next allocation reads the memory status again. (see CheckMemoryBeforeAlloc)
+    // The count tells a read of the status that started before the change not to put the check off. (see CheckAvailableMemory)
+    // The caller has set the new limit, and the count goes up after it and before the check is due.
     void InvalidateMemoryCheck()
     {
+        Interlocked::Increment(&m_memoryLimitChanges);
+        MemoryBarrier();
         VolatileStore(&m_memoryCheckAt, (size_t)0);
     }
 
@@ -600,6 +604,8 @@ private:
     // the commit count at which CheckMemoryBeforeAlloc reads the memory status again, and the claim of the thread that does
     size_t m_memoryCheckAt;
     int m_memoryCheckBusy;
+    // how many times the limit has changed (see InvalidateMemoryCheck)
+    size_t m_memoryLimitChanges;
     // the committed free space in the reusable regions that the current GC drained, counted only when memory is low
     size_t m_reusableCommittedBytes;
     size_t m_totalLimit;
