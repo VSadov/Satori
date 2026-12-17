@@ -213,7 +213,7 @@ private:
     static void CatchUpAllocationTick(AllocatedBytesCounter* counter);
     static void MaybeFireAllocationTick(AllocatedBytesCounter* counter, size_t total, AllocationTickKind kind, SatoriObject* obj, size_t size);
 
-    void UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext * context);
+    void UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext * context, bool checkMemory = true);
     bool GatedThreadLocalCollectAndRetry(SatoriRegion* region, size_t allocBytes, size_t size, ThreadLocalCollectionTrigger trigger);
     NOINLINE void RefundUnusedSmallContextForNoGc(SatoriAllocationContext* context);
     void CheckNoGcAllowanceBySize(SatoriAllocationContext* context, size_t size);

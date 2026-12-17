@@ -1019,12 +1019,13 @@ static void OnNoGcSmallRefill(SatoriRecycler* recycler, size_t charge, size_t sl
     }
 }
 
-void SatoriAllocator::UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext* context)
+// checkMemory is false when the caller checks the memory itself. (see SatoriRecycler::MaybeTriggerGC)
+void SatoriAllocator::UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext* context, bool checkMemory)
 {
     size_t curAllocBytes = context->alloc_bytes + context->alloc_bytes_uoh;
     if (curAllocBytes == 0)
     {
-        m_heap->Recycler()->MaybeTriggerGC(gc_reason::reason_alloc_soh);
+        m_heap->Recycler()->MaybeTriggerGC(gc_reason::reason_alloc_soh, checkMemory);
         return;
     }
 
@@ -1042,7 +1043,7 @@ void SatoriAllocator::UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext* c
 
     if (curAllocBytes - t_lastAllocBytesAtGCcheck >= Satori::REGION_SIZE_GRANULARITY)
     {
-        m_heap->Recycler()->MaybeTriggerGC(gc_reason::reason_alloc_soh);
+        m_heap->Recycler()->MaybeTriggerGC(gc_reason::reason_alloc_soh, checkMemory);
         t_lastAllocBytesAtGCcheck = curAllocBytes;
     }
     else
@@ -1992,7 +1993,9 @@ SatoriObject* SatoriAllocator::AllocHuge(SatoriAllocationContext* context, size_
     CheckNoGcAllowanceBySize(context, size);
 
     // when allocations cross certain thresholds, check if GC should start or help is needed.
-    UpdateAllocStatsAndHelpIfNeeded(context);
+    // Not the memory, that is checked below for the size of the object. A check for no size would collect at the limit,
+    // and release the free run that can take the object with nothing to commit.
+    UpdateAllocStatsAndHelpIfNeeded(context, /* checkMemory */ false);
 
     size_t regionSize = SatoriRegion::RegionSizeForAlloc(size);
     _ASSERTE(regionSize > Satori::REGION_SIZE_GRANULARITY);

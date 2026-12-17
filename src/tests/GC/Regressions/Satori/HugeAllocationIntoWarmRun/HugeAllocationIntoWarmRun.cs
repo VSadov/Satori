@@ -9,7 +9,7 @@ using Xunit;
 
 // A huge allocation that would cross the hard limit if it committed its memory first runs a GC that releases the free memory.
 // Not when a run of free memory can take the object with nothing to commit: the allocation commits nothing then,
-// and the GC would release that very run.
+// and the GC would release that very run. That holds also when the heap has committed all that the limit allows.
 //
 // The run is where an object of the same length was. A huge object takes a region of whole 2 MiB granules, and the region header
 // takes the start of the first one. An object that fills its region to the end leaves a run that is committed in full. A 64 MiB array
@@ -30,6 +30,8 @@ public static class HugeAllocationIntoWarmRun
     [Theory]
     [InlineData(FillsRegion, 32)]
     [InlineData(EndsInLastGranule, 32)]
+    [InlineData(FillsRegion, 0)]
+    [InlineData(EndsInLastGranule, 0)]
     public static void TakesFreeRunWithoutCollecting(int length, int headroomMiB)
     {
         if (!Environment.Is64BitProcess ||
@@ -82,6 +84,10 @@ public static class HugeAllocationIntoWarmRun
     {
         try
         {
+            // A thread checks the GC budgets and the memory as it allocates, every so many bytes. The first sleep allocates
+            // the thread's statics, and would make the check that is due for the dropped objects. So the thread sleeps before
+            // it drops them, and leaves that check to the measured allocation, under the limit.
+            Thread.Sleep(1);
             AllocateTwoAndDrop(length);
             s_helperReady = true;
             while (!s_go)

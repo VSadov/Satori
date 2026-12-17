@@ -2086,14 +2086,18 @@ void SatoriRecycler::WaitForTrimmerToStop()
 //        - could consider user input as to favor latency or throughput
 //        - ??
 
-void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
+// checkMemory is false when the caller checks the memory next, for the size of what it allocates. (see SatoriAllocator::AllocHuge)
+void SatoriRecycler::MaybeTriggerGC(gc_reason reason, bool checkMemory)
 {
     // A full GC notification does not start a GC, so the GC rate does not hold it back.
     // It also comes before a GC that this call may start.
     MaybeCheckFullGCApproach();
 
     // Nor does the GC rate hold back a check of the memory, when it is due.
-    CheckMemoryBeforeAlloc(0);
+    if (checkMemory)
+    {
+        CheckMemoryBeforeAlloc(0);
+    }
 
     int generation = 0;
 

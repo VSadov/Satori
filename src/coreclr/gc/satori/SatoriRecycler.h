@@ -136,7 +136,7 @@ public:
     // gen1Trigger is the allocation at which the budget starts a GC, as the caller compared it, or SIZE_MAX to read it here.
     bool TryStartGC(int generation, gc_reason reason, size_t gen1Trigger = SIZE_MAX);
     bool HelpOnce(bool waitForGC = false);
-    void MaybeTriggerGC(gc_reason reason);
+    void MaybeTriggerGC(gc_reason reason, bool checkMemory = true);
     void CheckMemoryBeforeAlloc(size_t allocSize);
     bool IsMemoryCheckDue(size_t allocSize);
 
