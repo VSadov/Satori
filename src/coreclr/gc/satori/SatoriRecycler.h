@@ -142,11 +142,11 @@ public:
 
     // A new limit moves the reserve, so the next allocation reads the memory status again. (see CheckMemoryBeforeAlloc)
     // The count tells a read of the status that started before the change not to put the check off. (see CheckAvailableMemory)
-    // The caller has set the new limit, and the count goes up after it and before the check is due.
+    // The caller has set the new limit, and the count goes up after it and before the check is due: the increment is interlocked,
+    // and the store that makes the check due is a release. The read of the status fences between its store and the count.
     void InvalidateMemoryCheck()
     {
         Interlocked::Increment(&m_memoryLimitChanges);
-        MemoryBarrier();
         VolatileStore(&m_memoryCheckAt, (size_t)0);
     }
 

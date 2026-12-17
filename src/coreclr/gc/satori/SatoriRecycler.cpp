@@ -2183,15 +2183,16 @@ size_t SatoriRecycler::CheckAvailableMemory(size_t* total, size_t* toLimit)
     // The limit can change while this reads it. The change makes the check due, and what is set here for the old limit must not
     // put it off again. The count goes up after the limit changes, so if it is the same after the store below, the store came
     // before the change made the check due, or the limit read here is the new one. (see InvalidateMemoryCheck)
+    // NB: the acquire keeps the limit read after the count. What reads the threshold only compares it, so its stores need no barrier.
     size_t limitChanges = VolatileLoad(&m_memoryLimitChanges);
     size_t available = GetAvailableMemory(m_heap, total, toLimit);
-    VolatileStore(&m_memoryCheckAt, m_heap->GetBytesCommitted() + max(available / 2, (size_t)Satori::REGION_SIZE_GRANULARITY));
+    VolatileStoreWithoutBarrier(&m_memoryCheckAt, m_heap->GetBytesCommitted() + max(available / 2, (size_t)Satori::REGION_SIZE_GRANULARITY));
 
     // the store before the read
     MemoryBarrier();
     if (VolatileLoadWithoutBarrier(&m_memoryLimitChanges) != limitChanges)
     {
-        VolatileStore(&m_memoryCheckAt, (size_t)0);
+        VolatileStoreWithoutBarrier(&m_memoryCheckAt, (size_t)0);
     }
 
     return available;
@@ -2224,7 +2225,7 @@ void SatoriRecycler::CheckMemoryBeforeAlloc(size_t allocSize)
 
     // A no-GC region has committed what its allocations need. One check at a time, the others go on.
     if (NoGcBlocksCollections() ||
-        Interlocked::CompareExchange(&m_memoryCheckBusy, 1, 0) != 0)
+        Interlocked::CompareExchangeAcq(&m_memoryCheckBusy, 1, 0) != 0)
     {
         return;
     }

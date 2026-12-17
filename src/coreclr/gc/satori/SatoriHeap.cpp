@@ -195,7 +195,9 @@ bool SatoriHeap::TrySetHardLimit(size_t hardLimit)
         return false;
     }
 
-    VolatileStore(&m_hardLimit, hardLimit);
+    // Commit reads the limit under the lock, and the others only take the number.
+    // The read of the memory status gets the new limit from the caller. (see InvalidateMemoryCheck)
+    VolatileStoreWithoutBarrier(&m_hardLimit, hardLimit);
     return true;
 }
 
