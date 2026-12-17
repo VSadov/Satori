@@ -584,18 +584,9 @@ size_t SatoriPage::CardlessGranules(size_t word)
 }
 #endif
 
-// The free bits of a word, and when asked, only the free granules that are committed in full.
-// The warm bit of a granule is written before its free bit is set, so a free granule has its warm bit.
-size_t SatoriPage::FreeWord(size_t word, bool warmOnly)
-{
-    size_t bits = m_freeBitmap[word];
-    return warmOnly ? bits & m_warmBitmap[word] : bits;
-}
-
 // Finds the first granule of a run of free granules that is the lowest (or the highest) among the runs that fit.
-// When asked, only among the runs of free granules that are committed in full.
 // The free bits are read as they are, claimers of single granules could change them meanwhile.
-size_t SatoriPage::FindRun(size_t count, bool fromTop, bool warmOnly)
+size_t SatoriPage::FindRun(size_t count, bool fromTop)
 {
     _ASSERTE(count > 1);
 
@@ -608,7 +599,7 @@ size_t SatoriPage::FindRun(size_t count, bool fromTop, bool warmOnly)
         size_t granule = first;
         while (granule < end)
         {
-            size_t word = FreeWord(granule / 64, warmOnly);
+            size_t word = m_freeBitmap[granule / 64];
             size_t bit = granule % 64;
             if (bit == 0 && word == 0)
             {
@@ -641,7 +632,7 @@ size_t SatoriPage::FindRun(size_t count, bool fromTop, bool warmOnly)
         while (granule > first)
         {
             size_t current = granule - 1;
-            size_t word = FreeWord(current / 64, warmOnly);
+            size_t word = m_freeBitmap[current / 64];
             size_t bit = current % 64;
             if (bit == 63 && word == 0)
             {
@@ -661,6 +652,106 @@ size_t SatoriPage::FindRun(size_t count, bool fromTop, bool warmOnly)
             else
             {
                 runLength = 0;
+            }
+
+            granule--;
+        }
+    }
+
+    return SIZE_MAX;
+}
+
+// Same as FindRun, but only among the runs that a claim can format with nothing to commit: the granules of the run are committed in full,
+// except the last one, which needs only `lastUnits` committed. (see FormatClaimed) A free granule is committed in full when it is warm.
+// The bits and the watermarks are read as they are. Only a claim makes the watermarks stable, see IsCommittedFor.
+size_t SatoriPage::FindCommittedRun(size_t count, bool fromTop, size_t lastUnits)
+{
+    _ASSERTE(count > 1);
+    _ASSERTE(lastUnits > 0 && lastUnits <= Satori::WATERMARK_UNITS_PER_GRANULE);
+
+    size_t first = FirstGranule();
+    size_t end = GranuleCount();
+
+    // A free granule that is not warm has some of its memory committed, and that may be enough for the last granule of a run.
+    auto canEndRun = [&](size_t granule)
+    {
+        return (m_commitWatermarks[granule] & Satori::WATERMARK_UNITS_MASK) >= lastUnits;
+    };
+
+    if (!fromTop)
+    {
+        // the count of the warm free granules right before this one
+        size_t warmRun = 0;
+        size_t granule = first;
+        while (granule < end)
+        {
+            size_t freeBits = m_freeBitmap[granule / 64];
+            size_t bit = granule % 64;
+            if (bit == 0 && freeBits == 0)
+            {
+                // nothing is free in the word
+                warmRun = 0;
+                granule += 64;
+                continue;
+            }
+
+            if ((freeBits >> bit) & 1)
+            {
+                bool warm = (m_warmBitmap[granule / 64] >> bit) & 1;
+                // this is the end of the run if it is long enough.
+                if (warmRun + 1 >= count && (warm || canEndRun(granule)))
+                {
+                    return granule + 1 - count;
+                }
+
+                warmRun = warm ? warmRun + 1 : 0;
+            }
+            else
+            {
+                warmRun = 0;
+            }
+
+            granule++;
+        }
+    }
+    else
+    {
+        // the count of the warm free granules from this one up, and 1 if the free granule right above them can end a run.
+        size_t warmRun = 0;
+        size_t endAbove = 0;
+        // the granule before this one is the next to look at
+        size_t granule = end;
+        while (granule > first)
+        {
+            size_t current = granule - 1;
+            size_t freeBits = m_freeBitmap[current / 64];
+            size_t bit = current % 64;
+            if (bit == 63 && freeBits == 0)
+            {
+                warmRun = 0;
+                endAbove = 0;
+                granule -= 64;
+                continue;
+            }
+
+            if (!((freeBits >> bit) & 1))
+            {
+                warmRun = 0;
+                endAbove = 0;
+            }
+            else if ((m_warmBitmap[current / 64] >> bit) & 1)
+            {
+                // this is the start of the run if it is long enough. Its last granule is warm, or the one right above the warm ones.
+                if (++warmRun + endAbove >= count)
+                {
+                    return current;
+                }
+            }
+            else
+            {
+                // the run cannot start here, but a run below can end here.
+                warmRun = 0;
+                endAbove = canEndRun(current) ? 1 : 0;
             }
 
             granule--;
@@ -715,13 +806,13 @@ bool SatoriPage::TryClearRun(size_t first, size_t count)
     return true;
 }
 
-size_t SatoriPage::TryClaimRun(size_t count, bool fromTop, bool warmOnly)
+size_t SatoriPage::TryClaimRun(size_t count, bool fromTop, size_t lastUnits)
 {
     // Every failed attempt means that somebody claimed a granule of the run that we found. That is rare,
     // and it is not worth looking for long on this page if it keeps happening.
     for (int attempt = 0; attempt < 4; attempt++)
     {
-        size_t first = FindRun(count, fromTop, warmOnly);
+        size_t first = lastUnits ? FindCommittedRun(count, fromTop, lastUnits) : FindRun(count, fromTop);
         if (first == SIZE_MAX || TryClearRun(first, count))
         {
             return first;
@@ -731,9 +822,11 @@ size_t SatoriPage::TryClaimRun(size_t count, bool fromTop, bool warmOnly)
     return SIZE_MAX;
 }
 
-bool SatoriPage::IsCommittedInFull(size_t first, size_t count)
+bool SatoriPage::IsCommittedFor(size_t first, size_t count, size_t lastUnits)
 {
-    for (size_t granule = first; granule < first + count; granule++)
+    _ASSERTE(count > 0 && lastUnits <= Satori::WATERMARK_UNITS_PER_GRANULE);
+    size_t last = first + count - 1;
+    for (size_t granule = first; granule < last; granule++)
     {
         if (m_commitWatermarks[granule] != Satori::WATERMARK_UNITS_PER_GRANULE)
         {
@@ -741,7 +834,12 @@ bool SatoriPage::IsCommittedInFull(size_t first, size_t count)
         }
     }
 
-    return true;
+    return (m_commitWatermarks[last] & Satori::WATERMARK_UNITS_MASK) >= lastUnits;
+}
+
+bool SatoriPage::IsCommittedInFull(size_t first, size_t count)
+{
+    return IsCommittedFor(first, count, Satori::WATERMARK_UNITS_PER_GRANULE);
 }
 
 // Gives back a page that was not published. The only thing committed in it is the card table: its header, and the slices that a claim

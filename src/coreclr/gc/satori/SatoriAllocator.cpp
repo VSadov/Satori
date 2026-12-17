@@ -384,17 +384,16 @@ SatoriRegion* SatoriAllocator::TryGetCachedRegion()
     return region;
 }
 
-// The region that a claim got could not be committed, but that does not mean that nothing can be had: a region that is committed in full
-// needs no commit. Looks for one in the order of the claims. The candidate that failed went back to its page as it was and is not warm.
+// The region that a claim got could not be committed, but that does not mean that nothing can be had: a region that has the commit
+// that commitSize asks for needs no commit. Looks for one in the order of the claims. The candidate that failed went back to its page as it was.
 // A granule that is not committed in full after its claim goes back, the same as a run. (see TryClaimWarmRun)
-// What is committed in full has what any commitSize asks for.
 SatoriRegion* SatoriAllocator::TryClaimWarmRegion(size_t granules, bool longLived, size_t commitSize)
 {
     SatoriRegion* result = nullptr;
     if (granules > 1)
     {
         size_t first;
-        SatoriPage* claimedPage = TryClaimWarmRun(granules, longLived, &first);
+        SatoriPage* claimedPage = TryClaimWarmRun(granules, longLived, commitSize, &first);
         if (claimedPage)
         {
             result = claimedPage->FormatClaimed(first, granules, commitSize);
@@ -426,13 +425,23 @@ SatoriRegion* SatoriAllocator::TryClaimWarmRegion(size_t granules, bool longLive
     return result;
 }
 
-// Claims a run of free granules that is committed in full, in the order of the claims, and returns its page and in *first its first granule,
-// or nullptr if no page has one. The caller formats the run, or gives it back. (see SatoriPage::PublishFreeGranules)
-// A granule or a run that is not committed in full after its claim goes back, and the search goes on: the trimmer can decommit a granule between
-// the look at its warm bit and the claim, and then the trimmer has cleared the bit, so the granule is not found again.
-SatoriPage* SatoriAllocator::TryClaimWarmRun(size_t granules, bool longLived, size_t* first)
+// Claims a run of free granules that can be formatted for commitSize with nothing to commit, (see SatoriPage::FormatClaimed) in the order
+// of the claims, and returns its page and in *first its first granule, or nullptr if no page has one. The caller formats the run, or gives it back.
+// (see SatoriPage::PublishFreeGranules) Such a run is committed in full, except its last granule, which needs only what commitSize asks of it:
+// the run of a huge object is often committed in full but for a part of its last granule, and the same object can take it again.
+// A run that does not have the commit after its claim goes back, and the search goes on: the trimmer can decommit a granule between
+// the look at it and the claim, and then the granule has less committed, so the run is not found again.
+SatoriPage* SatoriAllocator::TryClaimWarmRun(size_t granules, bool longLived, size_t commitSize, size_t* first)
 {
     _ASSERTE(granules > 1);
+    _ASSERTE(commitSize <= (granules << Satori::REGION_BITS));
+
+    // Every region that is asked for with a commitSize needs a part of its last granule, but if one did not, the run needs all.
+    size_t lastGranuleStart = (granules - 1) << Satori::REGION_BITS;
+    size_t lastUnits = commitSize > lastGranuleStart ?
+        (commitSize - lastGranuleStart + Satori::WATERMARK_UNIT - 1) >> Satori::WATERMARK_UNIT_BITS :
+        Satori::WATERMARK_UNITS_PER_GRANULE;
+
     SatoriPage* claimedPage = nullptr;
     size_t claimed = SIZE_MAX;
 
@@ -440,9 +449,9 @@ SatoriPage* SatoriAllocator::TryClaimWarmRun(size_t granules, bool longLived, si
     m_heap->ForEachPageFrom(0,
         [&](SatoriPage* page)
         {
-            while ((claimed = page->TryClaimRun(granules, /* fromTop */ longLived, /* warmOnly */ true)) != SIZE_MAX)
+            while ((claimed = page->TryClaimRun(granules, /* fromTop */ longLived, lastUnits)) != SIZE_MAX)
             {
-                if (page->IsCommittedInFull(claimed, granules))
+                if (page->IsCommittedFor(claimed, granules, lastUnits))
                 {
                     claimedPage = page;
                     return true;
@@ -1991,14 +2000,14 @@ SatoriObject* SatoriAllocator::AllocHuge(SatoriAllocationContext* context, size_
     size_t commitSize = SatoriRegion::HugeCommitSize(regionSize, size);
 
     // A huge object may take more memory than is left, collect first if so. (see CheckMemoryBeforeAlloc)
-    // Not if a run of free granules that is committed in full can take it: the object needs no commit then, and a GC that releases
-    // the free memory would release the run. Free granules that are not in one run are no place for the object, and do not count.
+    // Not if a run of free granules that has the commit that the object needs can take it: the object needs no commit then, and a GC
+    // that releases the free memory would release the run. Free granules that are not in one run are no place for the object, and do not count.
     // The run is claimed, not just looked for: another claim could take a run that was only seen.
     SatoriPage* warmPage = nullptr;
     size_t warmFirst = SIZE_MAX;
     if (m_heap->Recycler()->IsMemoryCheckDue(regionSize))
     {
-        warmPage = TryClaimWarmRun(granules, /* longLived */ false, &warmFirst);
+        warmPage = TryClaimWarmRun(granules, /* longLived */ false, commitSize, &warmFirst);
     }
 
     if (!warmPage)

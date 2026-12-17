@@ -2192,7 +2192,7 @@ bool SatoriRecycler::IsMemoryCheckDue(size_t allocSize)
 // A GC reads the memory status when it starts, and the allocations until the next GC can take much more than was available then.
 // So the status is read again when the heap has committed half of what was available at the last read, or before a huge allocation
 // that would commit more than that, or after the limit changes. (see SatoriGC::RefreshMemoryLimit) A huge allocation that a free run
-// committed in full can take commits nothing, and does not check. (see SatoriAllocator::AllocHuge)
+// can take with nothing to commit does not check. (see SatoriAllocator::AllocHuge)
 // If the allocation would not fit below the limit, a GC that compacts and releases all free memory
 // runs before it. Such a GC is not run when the heap has committed nothing since the last one: it would not make room either, and
 // the retry of a failed allocation would collect after the GC of the first try. (see SatoriGC::Alloc)

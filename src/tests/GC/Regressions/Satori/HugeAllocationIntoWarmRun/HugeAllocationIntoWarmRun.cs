@@ -3,20 +3,34 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Threading;
 using Xunit;
 
 // A huge allocation that would cross the hard limit if it committed its memory first runs a GC that releases the free memory.
-// Not when a run of free memory that is committed in full can take the object: the allocation commits nothing then,
+// Not when a run of free memory can take the object with nothing to commit: the allocation commits nothing then,
 // and the GC would release that very run.
+//
+// The run is where an object of the same length was. A huge object takes a region of whole 2 MiB granules, and the region header
+// takes the start of the first one. An object that fills its region to the end leaves a run that is committed in full. A 64 MiB array
+// does not: its region has one more granule, and only the start of it is committed, for the end of the array.
 public static class HugeAllocationIntoWarmRun
 {
     private const int MiB = 1024 * 1024;
-    // A huge object takes a region of whole 2 MiB granules, and the region header takes the start of the first one.
-    // This one fills its region to the end, so the region is committed in full, and so are its granules when it is free.
-    private const int HugeLength = 64 * MiB - 48 * 1024;
+    private const int FillsRegion = 64 * MiB - 48 * 1024;
+    private const int EndsInLastGranule = 64 * MiB;
+    private const int MaxAttempts = 4;
 
-    [Fact]
-    public static void TestEntryPoint()
+    private static volatile bool s_helperReady;
+    private static volatile bool s_go;
+    private static int s_collectionsBefore;
+    private static int s_collectionsAfter;
+    private static Exception? s_failure;
+
+    [Theory]
+    [InlineData(FillsRegion, 32)]
+    [InlineData(EndsInLastGranule, 32)]
+    public static void TakesFreeRunWithoutCollecting(int length, int headroomMiB)
     {
         if (!Environment.Is64BitProcess ||
             !GC.GetConfigurationVariables().TryGetValue("SatoriGC", out object? satori) || satori is not true)
@@ -24,28 +38,103 @@ public static class HugeAllocationIntoWarmRun
             return;
         }
 
-        AllocateAndDrop();
-        // A GC frees the region of a dead huge object when it sweeps, and the next GC finishes the sweep.
+        // also compiles what sets the limit, so that it allocates little when that matters
+        SetLimit(0);
+
+        // Releases the free memory, so that no run that an earlier case left can take the object.
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+        s_helperReady = false;
+        s_go = false;
+        s_failure = null;
+        Thread helper = new Thread(() => AllocateAfterDropping(length));
+        helper.Start();
+        while (!s_helperReady)
+        {
+            Thread.Sleep(1);
+        }
+
+        // A GC frees the regions of dead huge objects when it sweeps, and the next GC finishes the sweep.
         GC.Collect();
+        GC.WaitForPendingFinalizers();
         GC.Collect();
+        GC.WaitForPendingFinalizers();
 
         // Less room below the limit than the object takes: it fits only in the free memory that is committed.
-        long committed = GC.GetGCMemoryInfo().TotalCommittedBytes;
-        long limit = committed + 32 * MiB;
-        AppContext.SetData("GCHeapHardLimit", (ulong)limit);
-        GC.RefreshMemoryLimit();
-        Assert.Equal(limit, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        long limit = SetLimitAboveCommitted(headroomMiB * (long)MiB);
+        long available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
 
-        int collections = GC.CollectionCount(2);
-        byte[] huge = new byte[HugeLength];
-        int collectionsAfter = GC.CollectionCount(2);
-        GC.KeepAlive(huge);
-        Assert.Equal(collections, collectionsAfter);
+        s_go = true;
+        bool joined = helper.Join(TimeSpan.FromMinutes(2));
+        SetLimit(0);
+
+        Assert.True(joined);
+        if (s_failure is not null)
+        {
+            ExceptionDispatchInfo.Throw(s_failure);
+        }
+
+        Assert.Equal(limit, available);
+        Assert.Equal(s_collectionsBefore, s_collectionsAfter);
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void AllocateAndDrop()
+    private static void AllocateAfterDropping(int length)
     {
-        GC.KeepAlive(new byte[HugeLength]);
+        try
+        {
+            AllocateTwoAndDrop(length);
+            s_helperReady = true;
+            while (!s_go)
+            {
+                Thread.Sleep(1);
+            }
+
+            s_collectionsBefore = GC.CollectionCount(2);
+            byte[] huge = new byte[length];
+            s_collectionsAfter = GC.CollectionCount(2);
+            GC.KeepAlive(huge);
+        }
+        catch (Exception failure)
+        {
+            s_failure = failure;
+        }
+    }
+
+    // Leaves two runs that can take the object. The small regions that threads take meanwhile come from the lowest free memory
+    // that is committed: they may cut into one run, and leave the other one whole. Both objects live until both are allocated,
+    // so that a GC in between cannot free the first one for the second to take its place.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void AllocateTwoAndDrop(int length)
+    {
+        byte[] first = new byte[length];
+        byte[] second = new byte[length];
+        GC.KeepAlive(first);
+        GC.KeepAlive(second);
+    }
+
+    // Sets the limit to what the heap has committed, and `headroom` more. Returns the limit.
+    private static long SetLimitAboveCommitted(long headroom)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            long limit = GC.GetGCMemoryInfo().TotalCommittedBytes + headroom;
+            try
+            {
+                AppContext.SetData("GCHeapHardLimit", (ulong)limit);
+                GC.RefreshMemoryLimit();
+                return limit;
+            }
+            catch (InvalidOperationException) when (attempt < MaxAttempts)
+            {
+                // The heap committed more meanwhile, and the limit is below that.
+            }
+        }
+    }
+
+    // 0 is no limit.
+    private static void SetLimit(long bytes)
+    {
+        AppContext.SetData("GCHeapHardLimit", (ulong)bytes);
+        GC.RefreshMemoryLimit();
     }
 }

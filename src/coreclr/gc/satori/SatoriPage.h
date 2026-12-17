@@ -85,11 +85,14 @@ public:
     // Claims a run of free granules, the lowest (or the highest) one that fits. Returns its first granule or SIZE_MAX.
     // The threads that claim runs must not run this on the same page at the same time, but other threads
     // may claim single granules meanwhile. If one takes a granule from the run, the claim is rolled back and tried again.
-    // When asked, only among the runs of warm granules.
-    size_t TryClaimRun(size_t count, bool fromTop, bool warmOnly = false);
-    // The granules are claimed and all of them are committed in full. The commit of a claimed granule does not change.
-    // A granule that was warm when it was looked at may not be after it is claimed: the trimmer can claim it, decommit it
-    // and publish it as free between the look and the claim.
+    // When `lastUnits != 0`, only among the runs that are committed in full, except the last granule,
+    // which needs only `lastUnits` committed from its start. (see FindCommittedRun)
+    size_t TryClaimRun(size_t count, bool fromTop, size_t lastUnits = 0);
+    // The granules are claimed, all of them but the last one are committed in full, and the last one has at least `lastUnits`
+    // committed from its start. The commit of a claimed granule does not change. A granule that had its commit when it was looked at
+    // may not after it is claimed: the trimmer can claim it, decommit it and publish it as free between the look and the claim.
+    bool IsCommittedFor(size_t first, size_t count, size_t lastUnits);
+    // Same, and the last granule is committed in full too.
     bool IsCommittedInFull(size_t first, size_t count);
     // Formats claimed granules as a region, with at least commitSize bytes from its start committed, (a whole number of watermark units)
     // for the memory that its first use needs. If that is not possible, gives the granules back and returns nullptr.
@@ -290,8 +293,8 @@ private:
 #if _DEBUG
     size_t CardlessGranules(size_t word);
 #endif
-    size_t FindRun(size_t count, bool fromTop, bool warmOnly);
-    size_t FreeWord(size_t word, bool warmOnly);
+    size_t FindRun(size_t count, bool fromTop);
+    size_t FindCommittedRun(size_t count, bool fromTop, size_t lastUnits);
     bool TryClearRun(size_t first, size_t count);
     void ForgetSeenFree(size_t first, size_t count);
     bool IsTrimCandidate(size_t granule, bool onlyIfSeenFree);
