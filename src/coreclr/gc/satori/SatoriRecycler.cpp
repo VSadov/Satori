@@ -388,7 +388,9 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
     for (;;)
     {
-        size_t state = VolatileLoad(&recycler->m_workerState);
+        // NB: the reads of the state in this loop need no acquire. They only seed the interlocked updates, which fail if the
+        //     state has changed since the read, and which order what the worker does after them.
+        size_t state = VolatileLoadWithoutBarrier(&recycler->m_workerState);
         while (state & WORKER_STATE_SIGNALED)
         {
             if (recycler->TryUpdateWorkerState(state & ~WORKER_STATE_SIGNALED, state))
@@ -402,7 +404,7 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
         for (;;)
         {
-            state = VolatileLoad(&recycler->m_workerState);
+            state = VolatileLoadWithoutBarrier(&recycler->m_workerState);
             if (recycler->TryClaimSpinningInvite(state))
             {
                 goto released;
@@ -437,7 +439,7 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                     YieldProcessor();
                 }
 
-                state = VolatileLoad(&recycler->m_workerState);
+                state = VolatileLoadWithoutBarrier(&recycler->m_workerState);
                 if (recycler->TryClaimSpinningInvite(state))
                 {
                     goto released;
@@ -460,7 +462,7 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             while (now < limit);
 
             // Stop counting as spinning only if the gate is still not signaled; otherwise claim the invite.
-            state = VolatileLoad(&recycler->m_workerState);
+            state = VolatileLoadWithoutBarrier(&recycler->m_workerState);
             for (;;)
             {
                 if (recycler->TryClaimSpinningInvite(state))
@@ -480,7 +482,7 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                 // We timed out without consuming a wake. If an invite is pending and no other worker is available
                 // to take it (within MaxWorkers), claim it instead of retiring; otherwise unregister and exit.
                 int maxWorkers = -1;
-                state = VolatileLoad(&recycler->m_workerState);
+                state = VolatileLoadWithoutBarrier(&recycler->m_workerState);
                 for (;;)
                 {
                     _ASSERTE(WorkerAvailable(state) >= 1);
@@ -515,7 +517,7 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             //     may become visible only after we read the state, and a wake that the read missed could open the gate before.
             //     Without acknowledging that wake, WOKEN would stay set with the gate closed, and invites would wake nobody.
             //     The CAS makes our store visible before it, and fails if the state changed since the read.
-            state = VolatileLoad(&recycler->m_workerState);
+            state = VolatileLoadWithoutBarrier(&recycler->m_workerState);
             for (;;)
             {
                 _ASSERTE(WorkerAvailable(state) >= 1);
