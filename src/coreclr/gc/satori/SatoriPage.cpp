@@ -585,130 +585,67 @@ size_t SatoriPage::CardlessGranules(size_t word)
 #endif
 
 // Finds the first granule of a run of free granules that is the lowest (or the highest) among the runs that fit.
-// The free bits are read as they are, claimers of single granules could change them meanwhile.
-size_t SatoriPage::FindRun(size_t count, bool fromTop)
-{
-    _ASSERTE(count > 1);
-
-    size_t first = FirstGranule();
-    size_t end = GranuleCount();
-    size_t runLength = 0;
-
-    if (!fromTop)
-    {
-        size_t granule = first;
-        while (granule < end)
-        {
-            size_t word = m_freeBitmap[granule / 64];
-            size_t bit = granule % 64;
-            if (bit == 0 && word == 0)
-            {
-                // nothing is free in the word
-                runLength = 0;
-                granule += 64;
-                continue;
-            }
-
-            if ((word >> bit) & 1)
-            {
-                // this is the end of the run if it is long enough.
-                if (++runLength == count)
-                {
-                    return granule + 1 - count;
-                }
-            }
-            else
-            {
-                runLength = 0;
-            }
-
-            granule++;
-        }
-    }
-    else
-    {
-        // the granule before this one is the next to look at
-        size_t granule = end;
-        while (granule > first)
-        {
-            size_t current = granule - 1;
-            size_t word = m_freeBitmap[current / 64];
-            size_t bit = current % 64;
-            if (bit == 63 && word == 0)
-            {
-                runLength = 0;
-                granule -= 64;
-                continue;
-            }
-
-            if ((word >> bit) & 1)
-            {
-                // this is the start of the run if it is long enough.
-                if (++runLength == count)
-                {
-                    return current;
-                }
-            }
-            else
-            {
-                runLength = 0;
-            }
-
-            granule--;
-        }
-    }
-
-    return SIZE_MAX;
-}
-
-// Same as FindRun, but only among the runs that a claim can format with nothing to commit: the granules of the run are committed in full,
+// When `lastUnits != 0`, only among the runs that a claim can format with nothing to commit: the granules of the run are committed in full,
 // except the last one, which needs only `lastUnits` committed. (see FormatClaimed) A free granule is committed in full when it is warm.
-// The bits and the watermarks are read as they are. Only a claim makes the watermarks stable, see IsCommittedFor.
-size_t SatoriPage::FindCommittedRun(size_t count, bool fromTop, size_t lastUnits)
+// The bits and the watermarks are read as they are, claimers of single granules could change them meanwhile.
+// Only a claim makes the watermarks stable, see IsCommittedFor.
+size_t SatoriPage::FindRun(size_t count, bool fromTop, size_t lastUnits)
 {
     _ASSERTE(count > 1);
-    _ASSERTE(lastUnits > 0 && lastUnits <= Satori::WATERMARK_UNITS_PER_GRANULE);
+    _ASSERTE(lastUnits <= Satori::WATERMARK_UNITS_PER_GRANULE);
 
     size_t first = FirstGranule();
     size_t end = GranuleCount();
+
+    // The granules of a run before the last one are free, and warm if the run must be committed. They are counted from the bits.
+    // The last granule is looked up once there are enough granules before it, so a word with none of the others is skipped.
+    size_t coldToo = lastUnits ? 0 : SIZE_MAX;
+    auto bodyBits = [&](size_t word)
+    {
+        return m_freeBitmap[word] & (m_warmBitmap[word] | coldToo);
+    };
 
     // A free granule that is not warm has some of its memory committed, and that may be enough for the last granule of a run.
     auto canEndRun = [&](size_t granule)
     {
-        return (m_commitWatermarks[granule] & Satori::WATERMARK_UNITS_MASK) >= lastUnits;
+        if (granule >= end || !((m_freeBitmap[granule / 64] >> (granule % 64)) & 1))
+        {
+            return false;
+        }
+
+        return lastUnits == 0 ||
+            ((m_warmBitmap[granule / 64] >> (granule % 64)) & 1) ||
+            (m_commitWatermarks[granule] & Satori::WATERMARK_UNITS_MASK) >= lastUnits;
     };
 
+    // the count of the granules in a row that can come before the last one of a run, up to this one (or from this one up)
+    size_t bodyLength = 0;
     if (!fromTop)
     {
-        // the count of the warm free granules right before this one
-        size_t warmRun = 0;
         size_t granule = first;
         while (granule < end)
         {
-            size_t freeBits = m_freeBitmap[granule / 64];
+            size_t bits = bodyBits(granule / 64);
             size_t bit = granule % 64;
-            if (bit == 0 && freeBits == 0)
+            if (bit == 0 && bits == 0)
             {
-                // nothing is free in the word
-                warmRun = 0;
+                // no run goes on through the word. Whether its lowest granule can end a run was seen at the granule before.
+                bodyLength = 0;
                 granule += 64;
                 continue;
             }
 
-            if ((freeBits >> bit) & 1)
+            if ((bits >> bit) & 1)
             {
-                bool warm = (m_warmBitmap[granule / 64] >> bit) & 1;
-                // this is the end of the run if it is long enough.
-                if (warmRun + 1 >= count && (warm || canEndRun(granule)))
+                // the run ends with the next granule if it is long enough and that granule can end it.
+                if (++bodyLength >= count - 1 && canEndRun(granule + 1))
                 {
-                    return granule + 1 - count;
+                    return granule + 2 - count;
                 }
-
-                warmRun = warm ? warmRun + 1 : 0;
             }
             else
             {
-                warmRun = 0;
+                bodyLength = 0;
             }
 
             granule++;
@@ -716,42 +653,31 @@ size_t SatoriPage::FindCommittedRun(size_t count, bool fromTop, size_t lastUnits
     }
     else
     {
-        // the count of the warm free granules from this one up, and 1 if the free granule right above them can end a run.
-        size_t warmRun = 0;
-        size_t endAbove = 0;
         // the granule before this one is the next to look at
         size_t granule = end;
         while (granule > first)
         {
             size_t current = granule - 1;
-            size_t freeBits = m_freeBitmap[current / 64];
+            size_t bits = bodyBits(current / 64);
             size_t bit = current % 64;
-            if (bit == 63 && freeBits == 0)
+            if (bit == 63 && bits == 0)
             {
-                warmRun = 0;
-                endAbove = 0;
+                bodyLength = 0;
                 granule -= 64;
                 continue;
             }
 
-            if (!((freeBits >> bit) & 1))
+            if ((bits >> bit) & 1)
             {
-                warmRun = 0;
-                endAbove = 0;
-            }
-            else if ((m_warmBitmap[current / 64] >> bit) & 1)
-            {
-                // this is the start of the run if it is long enough. Its last granule is warm, or the one right above the warm ones.
-                if (++warmRun + endAbove >= count)
+                // this is the start of the run if it is long enough and the granule after the first count - 1 can end it.
+                if (++bodyLength >= count - 1 && canEndRun(current + count - 1))
                 {
                     return current;
                 }
             }
             else
             {
-                // the run cannot start here, but a run below can end here.
-                warmRun = 0;
-                endAbove = canEndRun(current) ? 1 : 0;
+                bodyLength = 0;
             }
 
             granule--;
@@ -812,7 +738,7 @@ size_t SatoriPage::TryClaimRun(size_t count, bool fromTop, size_t lastUnits)
     // and it is not worth looking for long on this page if it keeps happening.
     for (int attempt = 0; attempt < 4; attempt++)
     {
-        size_t first = lastUnits ? FindCommittedRun(count, fromTop, lastUnits) : FindRun(count, fromTop);
+        size_t first = FindRun(count, fromTop, lastUnits);
         if (first == SIZE_MAX || TryClearRun(first, count))
         {
             return first;

@@ -86,7 +86,7 @@ public:
     // The threads that claim runs must not run this on the same page at the same time, but other threads
     // may claim single granules meanwhile. If one takes a granule from the run, the claim is rolled back and tried again.
     // When `lastUnits != 0`, only among the runs that are committed in full, except the last granule,
-    // which needs only `lastUnits` committed from its start. (see FindCommittedRun)
+    // which needs only `lastUnits` committed from its start. (see FindRun)
     size_t TryClaimRun(size_t count, bool fromTop, size_t lastUnits = 0);
     // The granules are claimed, all of them but the last one are committed in full, and the last one has at least `lastUnits`
     // committed from its start. The commit of a claimed granule does not change. A granule that had its commit when it was looked at
@@ -293,8 +293,7 @@ private:
 #if _DEBUG
     size_t CardlessGranules(size_t word);
 #endif
-    size_t FindRun(size_t count, bool fromTop);
-    size_t FindCommittedRun(size_t count, bool fromTop, size_t lastUnits);
+    size_t FindRun(size_t count, bool fromTop, size_t lastUnits);
     bool TryClearRun(size_t first, size_t count);
     void ForgetSeenFree(size_t first, size_t count);
     bool IsTrimCandidate(size_t granule, bool onlyIfSeenFree);
