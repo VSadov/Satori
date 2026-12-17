@@ -20,10 +20,11 @@ public static class HugeAllocationIntoWarmRun
     private const int FillsRegion = 64 * MiB - 48 * 1024;
     private const int EndsInLastGranule = 64 * MiB;
     private const int MaxAttempts = 4;
+    private static readonly TimeSpan s_timeout = TimeSpan.FromMinutes(2);
 
     private static volatile bool s_helperReady;
     private static volatile bool s_go;
-    private static int s_collectionsBefore;
+    private static volatile bool s_cancel;
     private static int s_collectionsAfter;
     private static Exception? s_failure;
 
@@ -48,36 +49,43 @@ public static class HugeAllocationIntoWarmRun
 
         s_helperReady = false;
         s_go = false;
+        s_cancel = false;
         s_failure = null;
-        Thread helper = new Thread(() => AllocateAfterDropping(length));
+        // in the background, so that a helper that is left waiting does not keep the process from exiting
+        Thread helper = new Thread(() => AllocateAfterDropping(length)) { IsBackground = true };
         helper.Start();
-        while (!s_helperReady)
+        try
         {
-            Thread.Sleep(1);
+            Assert.True(SpinWait.SpinUntil(() => s_helperReady, s_timeout), "The helper did not drop the objects in time.");
+            ThrowIfHelperFailed();
+
+            // A GC frees the regions of dead huge objects when it sweeps, and the next GC finishes the sweep.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+
+            // Less room below the limit than the object takes: it fits only in the free memory that is committed.
+            long limit = SetLimitAboveCommitted(headroomMiB * (long)MiB);
+
+            // Counts from right where the limit is in force: nothing allocates from here until the helper does. A GC in between,
+            // which could release the run before the helper allocates, counts too.
+            int collectionsBefore = GC.CollectionCount(2);
+            s_go = true;
+            Assert.True(helper.Join(s_timeout), "The helper did not allocate in time.");
+            ThrowIfHelperFailed();
+
+            // This query allocates, so it waits until the helper has counted.
+            Assert.Equal(limit, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+            Assert.Equal(collectionsBefore, s_collectionsAfter);
         }
-
-        // A GC frees the regions of dead huge objects when it sweeps, and the next GC finishes the sweep.
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-
-        // Less room below the limit than the object takes: it fits only in the free memory that is committed.
-        long limit = SetLimitAboveCommitted(headroomMiB * (long)MiB);
-        long available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-
-        s_go = true;
-        bool joined = helper.Join(TimeSpan.FromMinutes(2));
-        SetLimit(0);
-
-        Assert.True(joined);
-        if (s_failure is not null)
+        finally
         {
-            ExceptionDispatchInfo.Throw(s_failure);
+            s_cancel = true;
+            SetLimit(0);
+            // so that a helper that is still around cannot allocate in the next case
+            helper.Join(s_timeout);
         }
-
-        Assert.Equal(limit, available);
-        Assert.Equal(s_collectionsBefore, s_collectionsAfter);
     }
 
     private static void AllocateAfterDropping(int length)
@@ -89,13 +97,30 @@ public static class HugeAllocationIntoWarmRun
             // it drops them, and leaves that check to the measured allocation, under the limit.
             Thread.Sleep(1);
             AllocateTwoAndDrop(length);
+        }
+        catch (Exception failure)
+        {
+            s_failure = failure;
+            return;
+        }
+        finally
+        {
+            // also when the drop failed: the main thread waits for this, and then looks for the failure
             s_helperReady = true;
-            while (!s_go)
+        }
+
+        while (!s_go)
+        {
+            if (s_cancel)
             {
-                Thread.Sleep(1);
+                return;
             }
 
-            s_collectionsBefore = GC.CollectionCount(2);
+            Thread.Sleep(1);
+        }
+
+        try
+        {
             byte[] huge = new byte[length];
             s_collectionsAfter = GC.CollectionCount(2);
             GC.KeepAlive(huge);
@@ -103,6 +128,14 @@ public static class HugeAllocationIntoWarmRun
         catch (Exception failure)
         {
             s_failure = failure;
+        }
+    }
+
+    private static void ThrowIfHelperFailed()
+    {
+        if (s_failure is not null)
+        {
+            ExceptionDispatchInfo.Throw(s_failure);
         }
     }
 
