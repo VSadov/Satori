@@ -1735,11 +1735,6 @@ void SatoriAllocator::TryGetRegularRegion(SatoriRegion*& region, size_t size)
     region = m_heap->Recycler()->TryGetReusable(minFree);
     if (region == nullptr)
     {
-        region = m_heap->Recycler()->TryGetReusableAfterSweep(minFree);
-    }
-
-    if (region == nullptr)
-    {
         // The granule right after the region, if it is free and already committed in full. That keeps the regions of a thread together
         // without formatting a cold granule ahead of warm capacity or cached regions.
         // Free memory has no header to read, so this takes a claim and nothing else.

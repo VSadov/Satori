@@ -616,9 +616,9 @@ size_t SatoriRecycler::RegionCount()
     return Gen1RegionCount() + Gen2RegionCount();
 }
 
-// Takes a reusable region that can serve an allocation of minFree bytes. Only the first few regions
+// Takes a parked region that can serve an allocation of minFree bytes. Only the first few regions
 // in each shard are considered, the rest stays where it is.
-SatoriRegion* SatoriRecycler::TryGetReusable(size_t minFree)
+SatoriRegion* SatoriRecycler::TryPopReusable(size_t minFree)
 {
     const size_t MAX_SCAN = 2;
     bool requireFullyCommitted = IsNoGcRegionActive();
@@ -635,18 +635,20 @@ SatoriRegion* SatoriRecycler::TryGetReusable(size_t minFree)
     return reusable;
 }
 
-// When memory is low, a thread that finds no reusable region sweeps the regions that the last GC left to sweep, until one of them
+// Takes a reusable region that can serve an allocation of minFree bytes.
+// When memory is low, a thread that finds no parked region that fits sweeps the regions that the last GC left to sweep, until one of them
 // is parked for reuse, rather than take a free granule. A GC that does not relocate leaves the sweeping to after the pause, and the
 // reusable queue is empty until the sweeping parks regions in it. Every thread that allocates then would take a new region, and the new
 // regions stay in the heap, so with each GC the heap would grow toward the limit while the parked space goes unused. (see KeepRegion)
 // The reuse candidates are swept first (see UpdateRegionsWorker), and when memory is low every one of them is parked, so this usually
 // sweeps one region. The sweeps are bounded, so that an allocation that no parked region can serve does not wait for the whole sweep.
 // User threads already sweep the deferred regions when they help. (see HelpOnce)
-SatoriRegion* SatoriRecycler::TryGetReusableAfterSweep(size_t minFree)
+SatoriRegion* SatoriRecycler::TryGetReusable(size_t minFree)
 {
-    if (!VolatileLoadWithoutBarrier(&m_isMemoryLow))
+    SatoriRegion* reusable = TryPopReusable(minFree);
+    if (reusable != nullptr || !VolatileLoadWithoutBarrier(&m_isMemoryLow))
     {
-        return nullptr;
+        return reusable;
     }
 
     const int MAX_SWEEPS = 16;
@@ -656,7 +658,7 @@ SatoriRegion* SatoriRecycler::TryGetReusableAfterSweep(size_t minFree)
         SweepAndReturnRegion(curRegion);
         Interlocked::Decrement(&m_deferredSweepCount);
 
-        SatoriRegion* reusable = TryGetReusable(minFree);
+        reusable = TryPopReusable(minFree);
         if (reusable)
         {
             return reusable;
@@ -683,11 +685,6 @@ SatoriRegion* SatoriRecycler::TryGetReusableForLarge(size_t minFree)
     if (reusable == nullptr)
     {
         reusable = TryGetReusable(minFree);
-    }
-
-    if (reusable == nullptr)
-    {
-        reusable = TryGetReusableAfterSweep(minFree);
     }
 
     _ASSERTE(reusable == nullptr || reusable->Occupancy() < Satori::REGION_SIZE_GRANULARITY);
