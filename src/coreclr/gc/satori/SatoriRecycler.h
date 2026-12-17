@@ -151,9 +151,10 @@ public:
     }
 
     // how many GCs have released all free memory (see BlockingCollectImpl)
+    // NB: what reads the count only compares it, and a GC counts while the world is stopped. The count publishes nothing.
     size_t GetTrimCount()
     {
-        return VolatileLoad(&m_trimCount);
+        return VolatileLoadWithoutBarrier(&m_trimCount);
     }
 
     bool IsBlockingPhase();

@@ -2692,7 +2692,7 @@ void SatoriRecycler::BlockingCollectImpl()
     {
         m_trimmer.TrimNow();
         m_committedAfterTrim = m_heap->GetBytesCommitted();
-        VolatileStore(&m_trimCount, m_trimCount + 1);
+        VolatileStoreWithoutBarrier(&m_trimCount, m_trimCount + 1);
     }
 
     bool walkHeapForDiagnostics = m_forceBlocking && m_condemnedGeneration == max_generation &&
