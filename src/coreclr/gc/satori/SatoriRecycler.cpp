@@ -2129,7 +2129,7 @@ void SatoriRecycler::MaybeTriggerGC(gc_reason reason)
 static size_t GetAvailableMemory(SatoriHeap* heap, size_t* total, size_t* toLimit)
 {
     bool isRestricted;
-    uint64_t limit = GCToOSInterface::GetPhysicalMemoryLimit(&isRestricted);
+    uint64_t limit = SatoriUtil::PhysicalMemoryLimit(&isRestricted);
     uint64_t available;
 #ifdef TARGET_WINDOWS
     uint64_t availableCommit;

@@ -412,7 +412,7 @@ static bool ComputeHardLimit(uint64_t totalPhysicalMem, bool isRestricted, size_
 
 HRESULT SatoriGC::Initialize()
 {
-    g_totalPhysicalMem = GCToOSInterface::GetPhysicalMemoryLimit(&g_isRestrictedPhysicalMem);
+    g_totalPhysicalMem = SatoriUtil::PhysicalMemoryLimit(&g_isRestrictedPhysicalMem);
     GCConfig::SetGCHighMemPercent(SatoriUtil::HighMemoryPercent());
     GCConfig::SetLOHThreshold(GetLOHThreshold());
 
@@ -1051,8 +1051,14 @@ void SatoriGC::BulkMoveWithWriteBarrier(void* dst, const void* src, size_t byteC
 
 int SatoriGC::RefreshMemoryLimit()
 {
+    // The physical memory that DOTNET_GCTotalPhysicalMemory sets does not change, and as in the stock GC, neither does the limit.
+    if (GCConfig::GetGCTotalPhysicalMemory() != 0)
+    {
+        return refresh_success;
+    }
+
     bool isRestricted;
-    uint64_t totalPhysicalMem = GCToOSInterface::GetPhysicalMemoryLimit(&isRestricted);
+    uint64_t totalPhysicalMem = SatoriUtil::PhysicalMemoryLimit(&isRestricted);
 
     GCConfig::RefreshHeapHardLimitSettings();
     size_t hardLimit;

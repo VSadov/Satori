@@ -872,6 +872,24 @@ public:
         return target;
     }
 
+    // The physical memory that the GC works with: DOTNET_GCTotalPhysicalMemory, which counts as restricted, as a container would,
+    // or what the OS reports. Same as in the stock GC. (see GCHeap::Initialize)
+    static uint64_t PhysicalMemoryLimit(bool* isRestricted = nullptr)
+    {
+        uint64_t configured = (uint64_t)GCConfig::GetGCTotalPhysicalMemory();
+        if (configured != 0)
+        {
+            if (isRestricted)
+            {
+                *isRestricted = true;
+            }
+
+            return configured;
+        }
+
+        return GCToOSInterface::GetPhysicalMemoryLimit(isRestricted);
+    }
+
     // DOTNET_GCHighMemPercent, at most 99. The physical memory above the threshold is kept free. (see GetAvailableMemory in SatoriRecycler.cpp)
     // The default is the same as in the stock GC (see gc_heap::compute_memory_settings): 90, or with 80 GB or more,
     // 100 - min(10, 3 + 47 / processor count). SatoriGC::Initialize stores what this returns as the setting.
@@ -884,7 +902,7 @@ public:
         }
 
         uint32_t availablePercent = 10;
-        if (GCToOSInterface::GetPhysicalMemoryLimit() >= (uint64_t)80 * 1024 * 1024 * 1024)
+        if (PhysicalMemoryLimit() >= (uint64_t)80 * 1024 * 1024 * 1024)
         {
             availablePercent = min(availablePercent, 3 + 47 / GCToOSInterface::GetTotalProcessorCount());
         }
