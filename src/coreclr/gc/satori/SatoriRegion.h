@@ -241,13 +241,20 @@ public:
     void PreSweep();
     void FinishSweepForPreSwept();
 
-    // When memory is low, sweeping and relocation count the bytes that died in the regions since their last sweep, and, at most,
-    // how many of them were in the objects that the last sweep found alive. A gen1 GC finds those only in gen1 regions, and it finds
-    // the rest as well, since they are in the objects allocated since. (see SatoriRecycler::AdjustHeuristics)
+    // When memory is low, the sweeping and relocation of a GC count the bytes that died in the regions since their last sweep,
+    // and the next GC takes the count. A gen1 GC counts all of them, and a full GC counts, in each region, at most as many as were
+    // in the objects that the last sweep found alive. (see SatoriRecycler::AdjustHeuristics)
+    enum class DeadBytes : uint8_t
+    {
+        None,
+        All,
+        InSweptObjects,
+    };
+
     // occupancyBefore is the occupancy as of the last sweep, with what was allocated since, and sweptOccupancy is the part
     // that the last sweep found alive.
-    static void CountDeadBytes(bool count);
-    static void TakeDeadBytes(size_t* dead, size_t* deadInSweptObjects);
+    static void CountDeadBytes(DeadBytes what);
+    static size_t TakeDeadBytes();
     static void NoteDeadBytes(size_t occupancyBefore, size_t occupancyAfter, size_t sweptOccupancy);
     size_t SweptOccupancy();
 
@@ -345,8 +352,8 @@ private:
     // see SetMinFreeListCapacity
     static size_t s_minFreeListCapacity;
     // see CountDeadBytes
-    static bool s_countDeadBytes;
-    static size_t s_deadBytes[2];
+    static DeadBytes s_deadBytesToCount;
+    static size_t s_deadBytes;
 
     // unreachable finalizables wait this many to a FIFO while their memory is prefetched (see PendFinalizables)
     static const int FINALIZABLE_PREFETCH_QUEUE = 16;

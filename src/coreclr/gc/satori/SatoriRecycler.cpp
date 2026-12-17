@@ -2378,8 +2378,7 @@ void SatoriRecycler::AdjustHeuristics()
     // An aggressive GC, which releases all free memory, is still followed by a full GC, so that its sweeping demotes the regions
     // without tracking their objects.
     bool wasLow = m_isMemoryLow;
-    size_t dead, deadInSweptObjects;
-    SatoriRegion::TakeDeadBytes(&dead, &deadInSweptObjects);
+    size_t dead = SatoriRegion::TakeDeadBytes();
     m_isMemoryLow = available < margin;
     m_lowMemoryOverrun = 0;
     if (m_isMemoryLow)
@@ -2401,7 +2400,7 @@ void SatoriRecycler::AdjustHeuristics()
                     m_lowMemoryUnproductiveFullGcsToSwitch = min(m_lowMemoryUnproductiveFullGcsToSwitch * 2, 64);
                 }
             }
-            else if (deadInSweptObjects >= allocated / 4)
+            else if (dead >= allocated / 4)
             {
                 m_lowMemoryGen1 = false;
                 m_lowMemoryUnproductiveFullGcs = 0;
@@ -2435,7 +2434,12 @@ void SatoriRecycler::AdjustHeuristics()
     }
 
     SatoriRegion::SetMinFreeListCapacity(m_isMemoryLow ? Satori::MIN_FREELIST_CAPACITY : Satori::REGULAR_MIN_FREELIST_CAPACITY);
-    SatoriRegion::CountDeadBytes(m_isMemoryLow);
+
+    // what the next GC will use of the garbage that this one finds
+    SatoriRegion::CountDeadBytes(
+        !m_isMemoryLow ? SatoriRegion::DeadBytes::None :
+        m_condemnedGeneration == 2 ? SatoriRegion::DeadBytes::InSweptObjects :
+        SatoriRegion::DeadBytes::All);
 
     // now figure if we will promote
     m_promoteAllRegions = false;

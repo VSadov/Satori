@@ -53,8 +53,8 @@
 
 const int SatoriRegion::MAX_LARGE_OBJ_SIZE = Satori::REGION_SIZE_GRANULARITY - Satori::MIN_FREE_SIZE - offsetof(SatoriRegion, m_firstObject);
 size_t SatoriRegion::s_minFreeListCapacity = Satori::REGULAR_MIN_FREELIST_CAPACITY;
-bool SatoriRegion::s_countDeadBytes = false;
-size_t SatoriRegion::s_deadBytes[2] = {};
+SatoriRegion::DeadBytes SatoriRegion::s_deadBytesToCount = SatoriRegion::DeadBytes::None;
+size_t SatoriRegion::s_deadBytes = 0;
 
 // Prefetch queue for traversals of thread-local object graphs (marking and escaping).
 // On Roslyn, lengths 4 and 8 performed the same, 16 and 32 were worse.
@@ -613,29 +613,34 @@ void SatoriRegion::SetMinFreeListCapacity(size_t capacity)
     s_minFreeListCapacity = capacity;
 }
 
-void SatoriRegion::CountDeadBytes(bool count)
+// The recycler takes the count and sets what to count next in the blocking phase, when nothing sweeps or relocates.
+// The sweeping that the GC before left is done by then, so all of it is counted as that GC set.
+void SatoriRegion::CountDeadBytes(DeadBytes what)
 {
-    s_countDeadBytes = count;
+    s_deadBytesToCount = what;
 }
 
-// The recycler takes the counts in the blocking phase, when nothing sweeps or relocates.
-void SatoriRegion::TakeDeadBytes(size_t* dead, size_t* deadInSweptObjects)
+size_t SatoriRegion::TakeDeadBytes()
 {
-    *dead = s_deadBytes[0] + s_deadBytes[1];
-    *deadInSweptObjects = s_deadBytes[1];
-    s_deadBytes[0] = s_deadBytes[1] = 0;
+    size_t dead = s_deadBytes;
+    s_deadBytes = 0;
+    return dead;
 }
 
 void SatoriRegion::NoteDeadBytes(size_t occupancyBefore, size_t occupancyAfter, size_t sweptOccupancy)
 {
-    if (s_countDeadBytes && occupancyBefore > occupancyAfter)
+    DeadBytes what = s_deadBytesToCount;
+    if (what != DeadBytes::None && occupancyBefore > occupancyAfter)
     {
         size_t dead = occupancyBefore - occupancyAfter;
-        size_t deadInSweptObjects = min(dead, sweptOccupancy);
-        Interlocked::ExchangeAdd64(&s_deadBytes[1], deadInSweptObjects);
-        if (dead > deadInSweptObjects)
+        if (what == DeadBytes::InSweptObjects)
         {
-            Interlocked::ExchangeAdd64(&s_deadBytes[0], dead - deadInSweptObjects);
+            dead = min(dead, sweptOccupancy);
+        }
+
+        if (dead != 0)
+        {
+            Interlocked::ExchangeAdd64(&s_deadBytes, dead);
         }
     }
 }
