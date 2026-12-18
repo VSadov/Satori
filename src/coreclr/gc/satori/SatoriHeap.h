@@ -40,31 +40,34 @@ class SatoriPage;
 class SatoriRegion;
 class SatoriObject;
 
-// Where a timed precommit looks at its deadline: while it searches for a cold granule, and right before each of its OS commits.
-enum class SatoriPrecommitPoint
+namespace Satori
 {
-    Search = 1,
-    CardSliceCommit = 2,
-    PayloadCommit = 3,
-};
-
-#if _DEBUG
-bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point);
-bool SatoriWantsNoGcCardlessGranules();
-#endif
-
-inline bool SatoriHasPrecommitDeadlineExpired(int64_t deadline, SatoriPrecommitPoint point = SatoriPrecommitPoint::Search)
-{
-    if (deadline == 0)
+    // Where a timed precommit looks at its deadline: while it searches for a cold granule, and right before each of its OS commits.
+    enum class PrecommitPoint
     {
-        return false;
-    }
+        Search = 1,
+        CardSliceCommit = 2,
+        PayloadCommit = 3,
+    };
+
 #if _DEBUG
-    return SatoriIsNoGcPrecommitExpired(deadline, point);
-#else
-    (void)point;
-    return SatoriUtil::GetTimeStamp() - deadline >= 0;
+    bool IsNoGcPrecommitExpired(int64_t deadline, PrecommitPoint point);
+    bool WantsNoGcCardlessGranules();
 #endif
+
+    inline bool HasPrecommitDeadlineExpired(int64_t deadline, PrecommitPoint point = PrecommitPoint::Search)
+    {
+        if (deadline == 0)
+        {
+            return false;
+        }
+#if _DEBUG
+        return IsNoGcPrecommitExpired(deadline, point);
+#else
+        (void)point;
+        return SatoriUtil::GetTimeStamp() - deadline >= 0;
+#endif
+    }
 }
 
 class SatoriHeap
@@ -197,7 +200,7 @@ public:
         size_t start = startHint % span;
         for (size_t i = 0; i < span; i++)
         {
-            if (deadline != 0 && (i & 63) == 63 && SatoriHasPrecommitDeadlineExpired(deadline))
+            if (deadline != 0 && (i & 63) == 63 && Satori::HasPrecommitDeadlineExpired(deadline))
             {
                 return false;
             }

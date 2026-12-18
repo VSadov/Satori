@@ -1659,7 +1659,7 @@ public class NoGCRegionScenarios
         public const int Length = 28;
     }
 
-    // Where the Pause 1 precommit stopped on its deadline (SatoriPrecommitPoint).
+    // Where the Pause 1 precommit stopped on its deadline (Satori::PrecommitPoint).
     private static class PrecommitPoint
     {
         public const long Search = 1;

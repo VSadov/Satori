@@ -2078,17 +2078,6 @@ void SatoriRecycler::WaitForTrimmerToStop()
     m_trimmer.WaitForStop();
 }
 
-//TUNING: We use a very simplistic approach for GC triggering here.
-//        By default: 
-//          SatoriUtil::Gen2Target() triggers Gen2 GC when heap size doubles.
-//          SatoriUtil::Gen1Target() triggers Gen1 GC when ephemeral size quadruples.
-// 
-//        There could be a lot of room to improve in this area:
-//        - could consider current CPU/memory load and adjust accordingly
-//        - could collect and use past history of the program behavior
-//        - could consider user input as to favor latency or throughput
-//        - ??
-
 // checkMemory is false when the caller checks the memory next, for the size of what it allocates. (see SatoriAllocator::AllocHuge)
 void SatoriRecycler::MaybeTriggerGC(gc_reason reason, bool checkMemory)
 {

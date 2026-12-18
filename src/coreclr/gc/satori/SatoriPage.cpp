@@ -458,7 +458,7 @@ size_t SatoriPage::TryClaimColdGranule(bool& budgetExpired, int64_t deadline)
     size_t wordCount = GranuleCount() / 64;
     for (size_t word = FirstGranule() / 64; word < wordCount; word++)
     {
-        if (SatoriHasPrecommitDeadlineExpired(deadline))
+        if (Satori::HasPrecommitDeadlineExpired(deadline))
         {
             budgetExpired = true;
             return SIZE_MAX;
@@ -466,7 +466,7 @@ size_t SatoriPage::TryClaimColdGranule(bool& budgetExpired, int64_t deadline)
 
         size_t eligible = ~(size_t)0;
 #if _DEBUG
-        if (deadline != 0 && SatoriWantsNoGcCardlessGranules())
+        if (deadline != 0 && Satori::WantsNoGcCardlessGranules())
         {
             // Test only: the granules that have no card slice, so that a test can stop a precommit between its two OS commits.
             eligible = CardlessGranules(word);
@@ -539,7 +539,7 @@ bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired,
 
         size_t committedEnd = granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS);
         size_t toCommit = Satori::REGION_SIZE_GRANULARITY - (committedUnits << Satori::WATERMARK_UNIT_BITS);
-        if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::PayloadCommit))
+        if (Satori::HasPrecommitDeadlineExpired(deadline, Satori::PrecommitPoint::PayloadCommit))
         {
             // Keep any card slice committed above, return the granule still cold, and stop without reporting OOM.
             PublishFreeGranules(granule, 1);
@@ -863,7 +863,7 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
             runEnd++;
         }
 
-        if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::CardSliceCommit))
+        if (Satori::HasPrecommitDeadlineExpired(deadline, Satori::PrecommitPoint::CardSliceCommit))
         {
             _ASSERTE(budgetExpired != nullptr);
             *budgetExpired = true;

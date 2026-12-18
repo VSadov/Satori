@@ -124,7 +124,7 @@ struct SatoriNoGcTestState
     int64_t Pause1SearchChecks;
     int64_t Pause1CardCommitsStarted;
     int64_t Pause1PayloadCommitsStarted;
-    // The SatoriPrecommitPoint at which the Pause 1 precommit stopped on its deadline, or 0.
+    // The Satori::PrecommitPoint at which the Pause 1 precommit stopped on its deadline, or 0.
     int64_t Pause1ExpiredAt;
     int64_t CanDecommitCards;
     // Uncapped usable counts in Pause 1 right before and after the Checked finalization queue is grown, or -1.
@@ -147,15 +147,15 @@ static bool IsNoGcTestHookEnabled()
     return s_noGcTestEnabled == 1;
 }
 
-bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point)
+bool Satori::IsNoGcPrecommitExpired(int64_t deadline, Satori::PrecommitPoint point)
 {
     _ASSERTE(deadline != 0);
     SatoriNoGcTestState* testState = s_noGcTestState;
     bool expired;
     if (s_deterministicPause1Active && testState != nullptr)
     {
-        int64_t& budget = point == SatoriPrecommitPoint::Search ? testState->Pause1SearchBudget : testState->Pause1OsCommitBudget;
-        if (point == SatoriPrecommitPoint::Search)
+        int64_t& budget = point == Satori::PrecommitPoint::Search ? testState->Pause1SearchBudget : testState->Pause1OsCommitBudget;
+        if (point == Satori::PrecommitPoint::Search)
         {
             testState->Pause1SearchChecks++;
         }
@@ -181,11 +181,11 @@ bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point)
                 testState->Pause1ExpiredAt = (int64_t)point;
             }
         }
-        else if (point == SatoriPrecommitPoint::CardSliceCommit)
+        else if (point == Satori::PrecommitPoint::CardSliceCommit)
         {
             testState->Pause1CardCommitsStarted++;
         }
-        else if (point == SatoriPrecommitPoint::PayloadCommit)
+        else if (point == Satori::PrecommitPoint::PayloadCommit)
         {
             testState->Pause1PayloadCommitsStarted++;
         }
@@ -195,7 +195,7 @@ bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point)
 }
 
 // Whether the Pause 1 precommit takes only the cold granules whose card slices are decommitted.
-bool SatoriWantsNoGcCardlessGranules()
+bool Satori::WantsNoGcCardlessGranules()
 {
     return s_deterministicPause1Active && s_noGcTestState != nullptr && s_noGcTestState->Pause1CardlessGranulesOnly != 0;
 }
