@@ -34,9 +34,6 @@ namespace System
         // of Rtm that do need to throw out to Bartok- or Binder-generated functions, then we could remove all of this.
         //------------------------------------------------------------------------------------------------------------
 
-        [ThreadStatic]
-        private static bool t_allocatingOutOfMemoryException;
-
         // This is the classlib-provided "get exception" function that will be invoked whenever the runtime
         // needs to throw an exception back to a method in a non-runtime module. The classlib is expected
         // to convert every code in the ExceptionIDs enum to an exception object.
@@ -58,10 +55,11 @@ namespace System
                     case ExceptionIDs.OutOfMemory:
                         Exception outOfMemoryException = PreallocatedOutOfMemoryException.Instance;
 
-                        // If possible, try to allocate proper out-of-memory exception with error message and stack trace
-                        if (!t_allocatingOutOfMemoryException)
+                        // If possible, try to allocate proper out-of-memory exception with error message and stack trace.
+                        // The flag that stops a nested attempt lives on the native thread, since accessing a thread static
+                        // may need an allocation, and failing that would come back here.
+                        if (RuntimeImports.RhTryEnterAllocatingOutOfMemoryException())
                         {
-                            t_allocatingOutOfMemoryException = true;
                             try
                             {
                                 outOfMemoryException = new OutOfMemoryException();
@@ -69,7 +67,7 @@ namespace System
                             catch
                             {
                             }
-                            t_allocatingOutOfMemoryException = false;
+                            RuntimeImports.RhExitAllocatingOutOfMemoryException();
                         }
 
                         return outOfMemoryException;
