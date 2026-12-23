@@ -1376,6 +1376,58 @@ inline void SatoriRegion::SetEscapedExtent(SatoriObject* o, size_t size)
     }
 }
 
+inline bool SatoriRegion::PushToMarkStackIfHasPointers(SatoriObject* obj)
+{
+    _ASSERTE(obj->SameRegion(this));
+    _ASSERTE(!obj->GetNextInLocalMarkStack());
+
+    if (obj->RawGetMethodTable()->ContainsGCPointersOrCollectible())
+    {
+        obj->SetNextInLocalMarkStack(m_markStack);
+        _ASSERTE(m_markStack == obj->GetNextInLocalMarkStack());
+        m_markStack = (int32_t)(obj->Start() - this->Start());
+        return true;
+    }
+
+    return false;
+}
+
+inline SatoriObject* SatoriRegion::PopFromMarkStack()
+{
+    if (m_markStack != 0)
+    {
+        SatoriObject* o = (SatoriObject*)(this->Start() + m_markStack);
+        m_markStack = o->GetNextInLocalMarkStack();
+        o->ClearNextInLocalMarkStack();
+        return o;
+    }
+
+    return nullptr;
+}
+
+// Escapes an object and everything reachable from it.
+inline void SatoriRegion::EscapeRecursively(SatoriObject* o)
+{
+    _ASSERTE(this->IsEscapeTrackedByCurrentThread());
+    _ASSERTE(o->SameRegion(this));
+
+    if (IsEscaped(o))
+    {
+        return;
+    }
+
+    size_t size = o->Size();
+    SetEscapedExtent(o, size);
+    m_escapedSize += (int32_t)size;
+
+    if (!o->RawGetMethodTable()->ContainsGCPointers())
+    {
+        return;
+    }
+
+    EscapeReachable(o);
+}
+
 inline bool SatoriRegion::IsExposed(SatoriObject** location)
 {
     // check the mark bit corresponding to the location

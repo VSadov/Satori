@@ -82,6 +82,7 @@ set(COMMON_RUNTIME_SOURCES
     ${GC_DIR}/satori/SatoriPage.cpp
     ${GC_DIR}/satori/SatoriObject.cpp
     ${GC_DIR}/satori/SatoriRegion.cpp
+    ${GC_DIR}/satori/SatoriEscape.cpp
     ${GC_DIR}/satori/SatoriRegionQueue.cpp
     ${GC_DIR}/satori/SatoriAllocator.cpp
     ${GC_DIR}/satori/SatoriRecycler.cpp

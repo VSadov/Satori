@@ -58,10 +58,6 @@ size_t SatoriRegion::s_minFreeListCapacity = Satori::REGULAR_MIN_FREELIST_CAPACI
 SatoriRegion::DeadBytes SatoriRegion::s_deadBytesToCount = SatoriRegion::DeadBytes::None;
 size_t SatoriRegion::s_deadBytes = 0;
 
-// Prefetch queue for traversals of thread-local object graphs (marking and escaping).
-// On Roslyn, lengths 4 and 8 performed the same, 16 and 32 were worse.
-typedef SatoriPrefetchQueue<8> ThreadLocalPrefetchQueue;
-
 // Root slots recorded while marking a thread-local region, so that updating pointers
 // can fix them up directly instead of walking the stack a second time.
 //
@@ -1287,35 +1283,6 @@ void SatoriRegion::MarkFn(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t fla
     }
 }
 
-inline bool SatoriRegion::PushToMarkStackIfHasPointers(SatoriObject* obj)
-{
-    _ASSERTE(obj->SameRegion(this));
-    _ASSERTE(!obj->GetNextInLocalMarkStack());
-
-    if (obj->RawGetMethodTable()->ContainsGCPointersOrCollectible())
-    {
-        obj->SetNextInLocalMarkStack(m_markStack);
-        _ASSERTE(m_markStack == obj->GetNextInLocalMarkStack());
-        m_markStack = (int32_t)(obj->Start() - this->Start());
-        return true;
-    }
-
-    return false;
-}
-
-inline SatoriObject* SatoriRegion::PopFromMarkStack()
-{
-    if (m_markStack != 0)
-    {
-        SatoriObject* o = (SatoriObject*)(this->Start() + m_markStack);
-        m_markStack = o->GetNextInLocalMarkStack();
-        o->ClearNextInLocalMarkStack();
-        return o;
-    }
-
-    return nullptr;
-}
-
 bool SatoriRegion::AnyExposed(size_t first, size_t length)
 {
     _ASSERTE(length % 8 == 0);
@@ -1349,79 +1316,6 @@ bool SatoriRegion::AnyExposed(size_t first, size_t length)
     }
 
     return m_bitmap[bitmapIndexL] & maskL;
-}
-
-void SatoriRegion::EscapeRecursively(SatoriObject* o)
-{
-    _ASSERTE(this->IsEscapeTrackedByCurrentThread());
-    _ASSERTE(o->SameRegion(this));
-
-    if (IsEscaped(o))
-    {
-        return;
-    }
-
-    size_t size = o->Size();
-    SetEscapedExtent(o, size);
-    m_escapedSize += (int32_t)size;
-
-    if (!o->RawGetMethodTable()->ContainsGCPointers())
-    {
-        return;
-    }
-
-    EscapeReachable(o);
-}
-
-// Escapes everything reachable from an escaped object.
-// NB: not inlined, so that the queue (and the stack protection that comes with a local array)
-//     is not on the more common paths in EscapeRecursively.
-NOINLINE void SatoriRegion::EscapeReachable(SatoriObject* o)
-{
-    // now recursively mark all the objects reachable from escaped object.
-    ThreadLocalPrefetchQueue queue;
-    while (true)
-    {
-        _ASSERTE(IsEscaped(o));
-        o->ForEachObjectRef(
-            [&](SatoriObject** ref)
-            {
-                // recursively escape all currently reachable objects
-                SatoriObject* child = *ref;
-                if (child->SameRegion(this) && !IsEscaped(child))
-                {
-                    // This is enough to know that the child is escaped. The other bits are set when the size is known.
-                    // (not reading the object here is the point of the queue)
-                    SetEscaped(child);
-                    if (SatoriObject* oldest = queue.Push(child))
-                    {
-                        size_t size = oldest->Size();
-                        SetEscapedExtent(oldest, size);
-                        m_escapedSize += (int32_t)size;
-                        PushToMarkStackIfHasPointers(oldest);
-                    }
-                }
-            }
-        );
-
-        o = PopFromMarkStack();
-        while (o == nullptr)
-        {
-            // the mark stack is empty, take the oldest queued object.
-            SatoriObject* queued = queue.Pop();
-            if (queued == nullptr)
-            {
-                // everything reachable is escaped.
-                return;
-            }
-
-            size_t size = queued->Size();
-            SetEscapedExtent(queued, size);
-            m_escapedSize += (int32_t)size;
-            PushToMarkStackIfHasPointers(queued);
-            o = PopFromMarkStack();
-        }
-    }
 }
 
 // Checks whether assigning [src, src+len) into [dst, dst+len) is a thread-local
@@ -1722,49 +1616,26 @@ bool SatoriRegion::IsTlgcProductive(size_t allocBytes)
     return allocatedInPeriod + UsableCapacity() >= m_usableAtAttach + Satori::REGION_SIZE_GRANULARITY / 4;
 }
 
-// NB: dst is not used. On x64 it is here to avoid argument shuffle in the barriers, and on arm64 it is not even passed.
-void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-{
-    region->EscapeRecursively(src);
-    if (region->m_escapedSize > Satori::MAX_ESCAPE_SIZE)
-    {
-        // the owner thread clears the marks and updates the history on its next allocation slow path.
-        // NB: no TLS here, see SatoriEscapeWorker.
-        region->StopEscapeTrackingFromBarrier();
-    }
-}
-
-// The write barriers get here through SatoriEscapeStub.
-// RhpCheckedLockCmpXchg and RhpCheckedXchg have the standard ABI and call this directly.
-//
-// The JIT assumes that a write barrier preserves all vector registers at their full width, and may keep live values in them.
-// The stub saves only what C++ code may change when it is compiled for the baseline instruction set.
-// Thus the code that is reachable from here:
-//  - must not call anything outside, such as memset, memcpy, TLS access or logging. The callee may use wider registers than
-//    the stub saves, or vzeroupper, and that would silently corrupt the live values.
-//    This is why the stores in SetEscaped and SetEscapedExtent are volatile, the compiler may turn ordinary stores
-//    into a call to memset.
-//  - must not use AVX or SVE - no intrinsics, compiler options or function attributes that allow them.
-//
-// Nothing checks this at build time. In Checked and Debug builds the barriers call a stub that checks the registers at run time.
-// (see InitializeEscapeStub)
-extern "C" void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-{
-    SatoriRegion::EscapeFn(dst, src, region);
-}
-
 #ifdef _DEBUG
 // The stubs that call SatoriEscapeStub and check that it preserves the vector registers. There is one for every register size.
 extern "C" void SatoriEscapeCheckStub128(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
 #if defined(HOST_AMD64)
 extern "C" void SatoriEscapeCheckStub256(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
 extern "C" void SatoriEscapeCheckStub512(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
+#elif defined(HOST_ARM64) && defined(HOST_UNIX)
+extern "C" void SatoriEscapeCheckStubSve(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
 #endif
 
-// What the checking stubs put in the registers - up to 32 vectors of up to 512 bits, then 8 mask registers.
+// What the checking stubs put in the registers - up to 32 vectors, then the mask registers.
+#if defined(HOST_ARM64)
+// SVE vectors can have 2048 bits, there are 16 masks with a bit for every byte of a vector.
+static const size_t ESCAPE_CHECK_PATTERN_SIZE = 32 * 256 + 16 * 32;
+#else
+static const size_t ESCAPE_CHECK_PATTERN_SIZE = 32 * 64 + 8 * 8;
+#endif
 extern "C"
 {
-    alignas(64) uint64_t g_satoriEscapeCheckPattern[32 * 8 + 8];
+    alignas(64) uint64_t g_satoriEscapeCheckPattern[ESCAPE_CHECK_PATTERN_SIZE / sizeof(uint64_t)];
 }
 
 SatoriRegion::EscapeFunc SatoriRegion::s_escapeStub = SatoriEscapeStub;
@@ -1789,6 +1660,11 @@ void SatoriRegion::InitializeEscapeStub()
     {
         s_escapeStub = SatoriEscapeCheckStub256;
     }
+#elif defined(HOST_ARM64) && defined(HOST_UNIX)
+    if (minipal_getcpufeatures() & ARM64IntrinsicConstants_Sve)
+    {
+        s_escapeStub = SatoriEscapeCheckStubSve;
+    }
 #endif
 }
 
@@ -1799,6 +1675,28 @@ extern "C" void SatoriEscapeCheckFailed(int reg)
         reg < 32 ? "vector" : "mask", reg % 32);
     GCToEEInterface::HandleFatalError(COR_E_EXECUTIONENGINE);
 }
+
+#if defined(HOST_ARM64) && defined(HOST_UNIX)
+// SatoriEscapeCheckStubSve calls this with what is in the registers after the call, in the same order as in the pattern.
+extern "C" void SatoriEscapeCheckSve(const uint8_t* actual, size_t vectorSize)
+{
+    const uint8_t* expected = (const uint8_t*)g_satoriEscapeCheckPattern;
+    size_t maskSize = vectorSize / 8;
+    if (memcmp(actual, expected, 32 * vectorSize + 16 * maskSize) == 0)
+    {
+        return;
+    }
+
+    for (int reg = 0; reg < 32 + 16; reg++)
+    {
+        size_t offset = reg < 32 ? reg * vectorSize : 32 * vectorSize + (reg - 32) * maskSize;
+        if (memcmp(actual + offset, expected + offset, reg < 32 ? vectorSize : maskSize) != 0)
+        {
+            SatoriEscapeCheckFailed(reg);
+        }
+    }
+}
+#endif
 #endif // _DEBUG
 
 ThreadLocalCollectionOutcome SatoriRegion::ThreadLocalCollect(size_t allocBytes, bool atTlgcLimit,

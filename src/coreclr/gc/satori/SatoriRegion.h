@@ -578,6 +578,7 @@ private:
     template <bool isConservative>
     static void UpdateFn(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags);
 
+    // These are in SatoriEscape.cpp.
     static void EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
     NOINLINE void EscapeReachable(SatoriObject* o);
 

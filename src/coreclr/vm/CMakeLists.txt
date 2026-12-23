@@ -522,6 +522,7 @@ set(GC_SOURCES_WKS
     ../gc/satori/SatoriPage.cpp
     ../gc/satori/SatoriObject.cpp
     ../gc/satori/SatoriRegion.cpp
+    ../gc/satori/SatoriEscape.cpp
     ../gc/satori/SatoriRegionQueue.cpp
     ../gc/satori/SatoriAllocator.cpp
     ../gc/satori/SatoriRecycler.cpp

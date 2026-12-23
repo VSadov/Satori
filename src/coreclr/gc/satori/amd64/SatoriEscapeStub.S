@@ -36,33 +36,12 @@
 #endif
 .endm
 
-// Expands "Op N" for the registers 0 - 15 or 0 - 31.
-.macro FOR_16_REGS Op
-        .irp    N, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-        \Op     \N
-        .endr
-.endm
-
-.macro FOR_32_REGS Op
-        FOR_16_REGS \Op
-        .irp    N, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
-        \Op     \N
-        .endr
-.endm
-
-.macro SAVE_128 N
-        movdqa  xmmword ptr [rsp + \N * 16], xmm\N
-.endm
-.macro RESTORE_128 N
-        movdqa  xmm\N, xmmword ptr [rsp + \N * 16]
-.endm
-
 //
 // void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
 //
 // The write barriers call this when a thread-local object escapes. (see SatoriRegion::m_escapeFunc)
-// The JIT keeps values in the vector registers across a write barrier, and C++ code does not preserve them.
-// The stub does, thus the barriers have nothing to save. See SatoriEscapeWorker for what it relies on.
+// The JIT keeps values in the vector registers across a write barrier. They are not saved here, because the code that
+// this calls is compiled without the use of vector registers. See SatoriEscapeWorker.
 //
 // On entry:
 //   rdi - dst
@@ -74,9 +53,6 @@
 //   rdi, rsi, rdx and all vector registers are preserved.
 //   rax, rcx, r8, r9, r10, r11 are trashed.
 //
-// NB: The upper parts of the vector registers are not saved, they stay as they are only because nothing here writes to
-//     them. That is why the registers are restored with an SSE instruction. A VEX-encoded one zeroes the upper part.
-//
 HIDDEN_SYMBOL SatoriEscapeStub
 NESTED_ENTRY SatoriEscapeStub, _TEXT, NoHandler
         push_nonvol_reg rbp
@@ -84,20 +60,16 @@ NESTED_ENTRY SatoriEscapeStub, _TEXT, NoHandler
         set_cfa_register rbp, (2*8)
         END_PROLOGUE
 
-        sub     rsp, 16 * 16 + 32
+        push    rdi
+        push    rsi
+        push    rdx
         and     rsp, -16
-
-        FOR_16_REGS SAVE_128
-        mov     [rsp + 16 * 16], rdi
-        mov     [rsp + 16 * 16 + 8], rsi
-        mov     [rsp + 16 * 16 + 16], rdx
 
         call    C_FUNC(SatoriEscapeWorker)
 
-        FOR_16_REGS RESTORE_128
-        mov     rdi, [rsp + 16 * 16]
-        mov     rsi, [rsp + 16 * 16 + 8]
-        mov     rdx, [rsp + 16 * 16 + 16]
+        mov     rdi, [rbp - 8]
+        mov     rsi, [rbp - 16]
+        mov     rdx, [rbp - 24]
 
         RESET_FRAME_WITH_RBP
         ret
@@ -120,6 +92,23 @@ NESTED_END SatoriEscapeStub, _TEXT
 
 #define CHECK_MASKS (32 * 64)
 
+// Expands "Op N" for the registers 0 - 15 or 0 - 31.
+.macro FOR_16_REGS Op
+        .irp    N, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        \Op     \N
+        .endr
+.endm
+
+.macro FOR_32_REGS Op
+        FOR_16_REGS \Op
+        .irp    N, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        \Op     \N
+        .endr
+.endm
+
+.macro SAVE_128 N
+        movdqa  xmmword ptr [rsp + \N * 16], xmm\N
+.endm
 .macro FILL_128 N
         movdqa  xmm\N, xmmword ptr [r10 + \N * 16]
 .endm
@@ -128,6 +117,9 @@ NESTED_END SatoriEscapeStub, _TEXT
         pxor    xmm\N, xmmword ptr [r10 + \N * 16]
         ptest   xmm\N, xmm\N
         jnz     1f
+.endm
+.macro RESTORE_128 N
+        movdqa  xmm\N, xmmword ptr [rsp + \N * 16]
 .endm
 
 .macro SAVE_256 N

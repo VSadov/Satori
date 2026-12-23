@@ -95,6 +95,8 @@ endif()
 #   set_target_properties(Runtime.GC.Server PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT Embedded)
 # endif (CLR_CMAKE_TARGET_WIN32)
 
+set_satori_escape_properties()
+
 add_library(Runtime.WorkstationGC STATIC
     ${COMMON_RUNTIME_SOURCES}
     ${FULL_RUNTIME_SOURCES}

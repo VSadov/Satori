@@ -90,6 +90,10 @@ private:
     int m_count;
 };
 
+// Prefetch queue for traversals of thread-local object graphs (marking and escaping).
+// On Roslyn, lengths 4 and 8 performed the same, 16 and 32 were worse.
+typedef SatoriPrefetchQueue<8> ThreadLocalPrefetchQueue;
+
 // A small FIFO of references to relocated objects whose forwarding pointers are prefetched.
 // Each entry records the reference slot and the relocated target object, so flushing or
 // evicting the oldest entry reads the prefetched forwarding pointer without re-reading the slot.

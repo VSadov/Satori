@@ -183,6 +183,27 @@ if ((NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI) OR CLR_CROSS_CO
   add_subdirectory(tools/aot/jitinterface)
 endif ()
 
+#-------------------------------------
+# Compile options of the Satori code that runs in the write barriers
+#-------------------------------------
+# On Unix SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers.
+# Every directory that builds the file must call this, since the properties of a source file apply to one directory.
+function(set_satori_escape_properties)
+  if(CLR_CMAKE_HOST_UNIX)
+    if(CLR_CMAKE_HOST_ARCH_AMD64)
+      # -mgeneral-regs-only would disable x87 as well, clang cannot compile <cmath> then.
+      set(NO_VECTOR_REGISTERS -mno-sse)
+    elseif(CLR_CMAKE_HOST_ARCH_ARM64)
+      set(NO_VECTOR_REGISTERS -mgeneral-regs-only)
+    endif()
+
+    # A precompiled header can be used only with the options that it was compiled with.
+    set_source_files_properties(${CLR_DIR}/gc/satori/SatoriEscape.cpp PROPERTIES
+      SKIP_PRECOMPILE_HEADERS ON
+      COMPILE_OPTIONS "${NO_VECTOR_REGISTERS}")
+  endif()
+endfunction()
+
 if(NOT CLR_CROSS_COMPONENTS_BUILD)
   if(NOT CLR_CMAKE_HOST_ARCH_WASM)
     add_subdirectory(nativeaot)

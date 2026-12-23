@@ -25,6 +25,7 @@ set(GC_SOURCES
   satori/SatoriHeap.cpp
   satori/SatoriPage.cpp
   satori/SatoriRegion.cpp
+  satori/SatoriEscape.cpp
   satori/SatoriObject.cpp
   satori/SatoriRegionQueue.cpp
   satori/SatoriAllocator.cpp
@@ -56,7 +57,9 @@ endif()
 if (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
   add_subdirectory(vxsort)
 
-  # The part of SatoriRegion.cpp that is in assembly. An object library, so that clrgc and clrgcexp share it.
+  set_satori_escape_properties()
+
+  # The part of SatoriEscape.cpp that is in assembly. An object library, so that clrgc and clrgcexp share it.
   # Cross components do not use it, and may not have an assembler for the target.
   if (NOT CLR_CROSS_COMPONENTS_BUILD)
     if (CLR_CMAKE_TARGET_WIN32)
