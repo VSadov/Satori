@@ -35,7 +35,13 @@
 #endif
 .endm
 
-// The integer registers that the write barriers must not change, other than lr.
+// The integer registers that need saving, other than fp and lr:
+//   x0 - x11, x13, x14 - the JIT keeps values in them across a write barrier. x14 is also the dst.
+//   x15, x17           - src and the place to continue from, the barrier needs them.
+// Those that do not:
+//   x12                - the barriers may trash it.
+//   x16                - region, it is computed from src again.
+//   x18                - the JIT does not use it, and on macOS it is reserved.
 .macro SAVE_INTEGERS
         stp     x0,  x1,  [fp, #16]
         stp     x2,  x3,  [fp, #32]
@@ -44,7 +50,7 @@
         stp     x8,  x9,  [fp, #80]
         stp     x10, x11, [fp, #96]
         stp     x13, x14, [fp, #112]
-        str     x15,      [fp, #128]
+        stp     x15, x17, [fp, #128]
 .endm
 
 .macro RESTORE_INTEGERS
@@ -55,27 +61,29 @@
         ldp     x8,  x9,  [fp, #80]
         ldp     x10, x11, [fp, #96]
         ldp     x13, x14, [fp, #112]
-        ldr     x15,      [fp, #128]
+        ldp     x15, x17, [fp, #128]
 .endm
 
 //
 // void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
 //
-// The write barriers call this when a thread-local object escapes. (see SatoriRegion::m_escapeFunc)
+// The write barriers jump here when a thread-local object escapes. (see SatoriRegion::m_escapeFunc)
 // The JIT keeps values in the vector registers across a write barrier. They are not saved here, because the code that
 // this calls is compiled without the use of vector registers. See SatoriEscapeWorker.
-// The stub saves the integer registers that the barriers must not change, thus the barriers have only lr to save.
 //
-// The arguments are where the write barriers have them, this is not callable from C++.
+// This is not a call, so that lr stays the return address of the barrier. Thus the barrier has nothing to save, and
+// a stack walk goes from here to the caller of the barrier. The arguments are where the write barriers have them.
+// This is not callable from C++.
 //
 // On entry:
 //   x15 - src
 //   x16 - region
+//   x17 - the place in the barrier to continue from
 //   (dst is not used and is not passed)
 //
 // On exit:
-//   x0 - x11, x13 - x15 and all vector and predicate registers are preserved.
-//   x12, x16, x17 and lr are trashed.
+//   x0 - x11, x13 - x16, lr and all vector and predicate registers are preserved.
+//   x12 and x17 are trashed.
 //
 HIDDEN_SYMBOL SatoriEscapeStub
 NESTED_ENTRY SatoriEscapeStub, _TEXT, NoHandler
@@ -87,9 +95,10 @@ NESTED_ENTRY SatoriEscapeStub, _TEXT, NoHandler
         bl      C_FUNC(SatoriEscapeWorker)
 
         RESTORE_INTEGERS
+        and     x16, x15, #0xFFFFFFFFFFE00000   // source region
         .cfi_def_cfa_register sp
         EPILOG_RESTORE_REG_PAIR_INDEXED fp, lr, 144
-        EPILOG_RETURN
+        EPILOG_BRANCH_REG x17
 NESTED_END SatoriEscapeStub, _TEXT
 
 #ifdef _DEBUG
@@ -154,14 +163,17 @@ NESTED_END SatoriEscapeStub, _TEXT
 //
 HIDDEN_SYMBOL SatoriEscapeCheckStub128
 NESTED_ENTRY SatoriEscapeCheckStub128, _TEXT, NoHandler
-        PROLOG_SAVE_REG_PAIR_INDEXED fp, lr, -16
+        PROLOG_SAVE_REG_PAIR_INDEXED fp, lr, -32
+        str     x17, [fp, #16]
 
         sub     sp, sp, #512
         STORE_VECTORS sp
         PREPARE_EXTERNAL_VAR g_satoriEscapeCheckPattern, x12
         LOAD_VECTORS x12
 
+        adr     x17, 2f
         bl      C_FUNC(SatoriEscapeStub)
+    2:
 
         PREPARE_EXTERNAL_VAR g_satoriEscapeCheckPattern, x12
         .irp    N, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
@@ -172,11 +184,13 @@ NESTED_ENTRY SatoriEscapeCheckStub128, _TEXT, NoHandler
         .endr
         LOAD_VECTORS sp
 
+        and     x16, x15, #0xFFFFFFFFFFE00000   // source region
+        ldr     x17, [fp, #16]
         .cfi_remember_state
         EPILOG_STACK_RESTORE
         .cfi_def_cfa_register sp
-        EPILOG_RESTORE_REG_PAIR_INDEXED fp, lr, 16
-        EPILOG_RETURN
+        EPILOG_RESTORE_REG_PAIR_INDEXED fp, lr, 32
+        EPILOG_BRANCH_REG x17
         .cfi_restore_state
 
     1:
@@ -225,7 +239,8 @@ NESTED_END SatoriEscapeCheckStub128, _TEXT
 //
 HIDDEN_SYMBOL SatoriEscapeCheckStubSve
 NESTED_ENTRY SatoriEscapeCheckStubSve, _TEXT, NoHandler
-        PROLOG_SAVE_REG_PAIR_INDEXED fp, lr, -144
+        PROLOG_SAVE_REG_PAIR_INDEXED fp, lr, -160
+        str     x17, [fp, #144]                 // after the space that SAVE_INTEGERS uses
 
         addvl   sp, sp, #-17
         addvl   sp, sp, #-17
@@ -233,7 +248,9 @@ NESTED_ENTRY SatoriEscapeCheckStubSve, _TEXT, NoHandler
         PREPARE_EXTERNAL_VAR g_satoriEscapeCheckPattern, x12
         LOAD_SVE x12
 
+        adr     x17, 1f
         bl      C_FUNC(SatoriEscapeStub)
+    1:
 
         SAVE_INTEGERS
         addvl   sp, sp, #-17
@@ -248,10 +265,12 @@ NESTED_ENTRY SatoriEscapeCheckStubSve, _TEXT, NoHandler
         LOAD_SVE sp
         RESTORE_INTEGERS
 
+        and     x16, x15, #0xFFFFFFFFFFE00000   // source region
+        ldr     x17, [fp, #144]
         EPILOG_STACK_RESTORE
         .cfi_def_cfa_register sp
-        EPILOG_RESTORE_REG_PAIR_INDEXED fp, lr, 144
-        EPILOG_RETURN
+        EPILOG_RESTORE_REG_PAIR_INDEXED fp, lr, 160
+        EPILOG_BRANCH_REG x17
 NESTED_END SatoriEscapeCheckStubSve, _TEXT
 
 #endif // _DEBUG

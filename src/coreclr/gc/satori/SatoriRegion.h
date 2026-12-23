@@ -42,8 +42,8 @@ class SatoriAllocationContext;
 struct ThreadLocalRootCache;
 struct ThreadLocalStayRuns;
 
-// The write barriers call the stub when an object escapes, and the stub calls the worker. The stub is in assembly, it preserves
-// the registers that the barriers must not change.
+// The write barriers go to the stub when an object escapes, and the stub calls the worker. The stub is in assembly, it preserves
+// the registers that the barriers use after that or must not change.
 // NB: C++ code must not call the stub, it may have a calling convention of its own. (see SatoriEscapeStub.asm, SatoriEscapeStub.S)
 extern "C" void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
 extern "C" void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
@@ -139,7 +139,7 @@ public:
     bool IsEscapeTrackedByCurrentThread();
 
 #ifdef _DEBUG
-    // Makes the write barriers call a stub that checks SatoriEscapeStub. Must be called before there are any regions.
+    // Makes the write barriers use a stub that checks SatoriEscapeStub. Must be called before there are any regions.
     static void InitializeEscapeStub();
 #endif
 
@@ -422,7 +422,7 @@ private:
             // just some thread-specific value that is easy to get.
             // TEB address could be used on Windows, for example
             size_t m_ownerThreadTag;
-            // NB: only the write barriers call this, see SatoriEscapeStub.
+            // NB: only the write barriers use this, see SatoriEscapeStub.
             EscapeFunc m_escapeFunc;
             int m_generation;
             // above fields are accessed from asm helpers

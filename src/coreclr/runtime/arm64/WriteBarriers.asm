@@ -566,15 +566,11 @@ RecordEscape
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards        ;; source is already escaped.
 
-        ;; SatoriEscapeStub, takes src in x15 and region in x16.
-        ;; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        ;; SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        ;; preserves all that matters after this, including lr.
+        adr     x17, AssignAndMarkCards
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  ;; source region
-        b       AssignAndMarkCards
+        br      x12
     LEAF_END RhpAssignRefArm64
 
 ;; Same as RhpAssignRefArm64, but with standard ABI.

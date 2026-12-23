@@ -62,14 +62,14 @@ NESTED_ENTRY SatoriEscapeStub, _TEXT, NoHandler
 
         push    rdi
         push    rsi
-        push    rdx
         and     rsp, -16
 
         call    C_FUNC(SatoriEscapeWorker)
 
         mov     rdi, [rbp - 8]
         mov     rsi, [rbp - 16]
-        mov     rdx, [rbp - 24]
+        mov     rdx, rsi
+        and     rdx, 0xFFFFFFFFFFE00000         // source region
 
         RESET_FRAME_WITH_RBP
         ret

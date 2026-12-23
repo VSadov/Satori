@@ -755,15 +755,11 @@ RecordEscape_SATORI_DYNAMIC
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI_DYNAMIC    ; source is already escaped.
 
-        ; SatoriEscapeStub, takes src in x15 and region in x16.
-        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        ; SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        ; preserves all that matters after this, including lr.
+        adr     x17, AssignAndMarkCards_SATORI_DYNAMIC
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
-        b       AssignAndMarkCards_SATORI_DYNAMIC
+        br      x12
     WRITE_BARRIER_END JIT_WriteBarrier_SATORI_DYNAMIC
 
 ;-----------------------------------------------------------------------------
@@ -876,15 +872,11 @@ RecordEscape_SATORI_DYNAMIC2
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI_DYNAMIC2    ; source is already escaped.
 
-        ; SatoriEscapeStub, takes src in x15 and region in x16.
-        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        ; SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        ; preserves all that matters after this, including lr.
+        adr     x17, AssignAndMarkCards_SATORI_DYNAMIC2
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
-        b       AssignAndMarkCards_SATORI_DYNAMIC2
+        br      x12
     WRITE_BARRIER_END JIT_WriteBarrier_SATORI_DYNAMIC2
 
 ;-----------------------------------------------------------------------------
@@ -1016,15 +1008,11 @@ RecordEscape_SATORI
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI        ; source is already escaped.
 
-        ; SatoriEscapeStub, takes src in x15 and region in x16.
-        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        ; SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        ; preserves all that matters after this, including lr.
+        adr     x17, AssignAndMarkCards_SATORI
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
-        b       AssignAndMarkCards_SATORI
+        br      x12
     WRITE_BARRIER_END JIT_WriteBarrier_SATORI
 
 ;-----------------------------------------------------------------------------
@@ -1097,14 +1085,11 @@ RecordEscape_SATORI2
         lsr         x17, x17, x12
         tbnz        x17, #0, Assign_SATORI2        ; source is already escaped.
 
-        ; SatoriEscapeStub, takes src in x15 and region in x16.
-        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        ; SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        ; preserves all that matters after this, including lr.
+        adr     x17, Assign_SATORI2
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        b       Assign_SATORI2
+        br      x12
     WRITE_BARRIER_END JIT_WriteBarrier_SATORI2
 
 ;-----------------------------------------------------------------------------
@@ -1214,15 +1199,11 @@ RecordEscape_SATORI_CONCURRENT
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI_CONCURRENT    ; source is already escaped.
 
-        ; SatoriEscapeStub, takes src in x15 and region in x16.
-        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        ; SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        ; preserves all that matters after this, including lr.
+        adr     x17, AssignAndMarkCards_SATORI_CONCURRENT
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
-        b       AssignAndMarkCards_SATORI_CONCURRENT
+        br      x12
     WRITE_BARRIER_END JIT_WriteBarrier_SATORI_CONCURRENT
 
 ;-----------------------------------------------------------------------------
@@ -1327,15 +1308,11 @@ RecordEscape_SATORI_CONCURRENT2
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI_CONCURRENT2    ; source is already escaped.
 
-        ; SatoriEscapeStub, takes src in x15 and region in x16.
-        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        ; SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        ; preserves all that matters after this, including lr.
+        adr     x17, AssignAndMarkCards_SATORI_CONCURRENT2
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
-        b       AssignAndMarkCards_SATORI_CONCURRENT2
+        br      x12
     WRITE_BARRIER_END JIT_WriteBarrier_SATORI_CONCURRENT2
 
 #endif  // FEATURE_SATORI_GC

@@ -758,20 +758,19 @@ endif
         jc      AssignAndMarkCards            ; source is already escaped.
 
         ; this helper has the standard ABI, thus no need for SatoriEscapeStub.
-        ; save only what we use after the call. this also aligns rsp.
-        push    rax
+        ; save only what we use after the call.
         push    rcx
         push    rdx
-        sub     rsp, 20h
+        sub     rsp, 28h                      ; the shadow space, and this also aligns rsp
 
         ; void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
         call    SatoriEscapeWorker
 
-        add     rsp, 20h
+        add     rsp, 28h
         pop     rdx
         pop     rcx
-        pop     rax
 
+        mov     rax, rdx                      ; the new object for the exchange
         mov     r8, rdx
         and     r8, 0FFFFFFFFFFE00000h        ; source region
         jmp     AssignAndMarkCards

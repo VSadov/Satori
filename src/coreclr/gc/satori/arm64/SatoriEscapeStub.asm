@@ -76,23 +76,33 @@
 ;
 ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
 ;
-; The write barriers call this when a thread-local object escapes. (see SatoriRegion::m_escapeFunc)
+; The write barriers jump here when a thread-local object escapes. (see SatoriRegion::m_escapeFunc)
 ; The JIT keeps values in the vector registers across a write barrier, and C++ code does not preserve all of them.
-; The stub does, and it does the same for the integer registers that the barriers must not change, thus the barriers
-; have nothing to save, other than lr. See SatoriEscapeWorker for what the stub relies on.
+; The stub does. See SatoriEscapeWorker for what it relies on.
 ;
-; The arguments are where the write barriers have them, this is not callable from C++.
+; This is not a call, so that lr stays the return address of the barrier. Thus the barrier has nothing to save, and
+; a stack walk goes from here to the caller of the barrier. The arguments are where the write barriers have them.
+; This is not callable from C++.
 ;
 ; On entry:
 ;   x15 - src
 ;   x16 - region
+;   x17 - the place in the barrier to continue from
 ;   (dst is not used and is not passed)
 ;
 ; On exit:
-;   x0 - x11, x13 - x15 and all vector registers are preserved.
-;   x12, x16, x17 and lr are trashed.
+;   x0 - x11, x13 - x16, lr and all vector registers are preserved.
+;   x12 and x17 are trashed.
 ;
-; NB: C++ code preserves only the lower halves of v8 - v15, and what is in there matters to the JIT in full.
+; The registers that need saving, other than fp and lr:
+;   x0 - x11, x13, x14 - the JIT keeps values in them across a write barrier. x14 is also the dst.
+;   x15, x17           - src and the place to continue from, the barrier needs them.
+;   q0 - q31           - the JIT keeps values in them across a write barrier. C++ code preserves only the lower halves of v8 - v15.
+; Those that do not:
+;   x12                - the barriers may trash it.
+;   x16                - region, it is computed from src again.
+;   x18                - it is reserved for the TEB.
+;
 ; NB: Restoring a q register clears the rest of the SVE register, when SVE is wider than 128 bits. The JIT does not use SVE then,
 ;     unless DOTNET_JitUseScalableVectorT is set in a Checked or Debug build.
 ;
@@ -106,7 +116,7 @@
         stp     x8,  x9,  [fp, #80]
         stp     x10, x11, [fp, #96]
         stp     x13, x14, [fp, #112]
-        str     x15,      [fp, #128]
+        stp     x15, x17, [fp, #128]
         sub     sp, sp, #512
         STORE_VECTORS sp
 
@@ -122,11 +132,12 @@
         ldp     x8,  x9,  [fp, #80]
         ldp     x10, x11, [fp, #96]
         ldp     x13, x14, [fp, #112]
-        ldr     x15,      [fp, #128]
+        ldp     x15, x17, [fp, #128]
+        and     x16, x15, #0xFFFFFFFFFFE00000   ; source region
 
         EPILOG_STACK_RESTORE
         EPILOG_RESTORE_REG_PAIR fp, lr, #144!
-        EPILOG_RETURN
+        EPILOG_NOP br x17
     NESTED_END SatoriEscapeStub
 
 #ifdef _DEBUG
@@ -170,32 +181,40 @@
 ; The entry and exit conditions are the same as for SatoriEscapeStub.
 ;
     NESTED_ENTRY SatoriEscapeCheckStub128
-        PROLOG_SAVE_REG_PAIR fp, lr, #-16!
+        PROLOG_SAVE_REG_PAIR fp, lr, #-32!
 
+        str     x17, [fp, #16]
         sub     sp, sp, #512
         STORE_VECTORS sp
         adrp    x12, g_satoriEscapeCheckPattern
         add     x12, x12, g_satoriEscapeCheckPattern
         LOAD_VECTORS x12
 
+        adr     x17, Checks
         bl      SatoriEscapeStub
 
+Checks
         adrp    x12, g_satoriEscapeCheckPattern
         add     x12, x12, g_satoriEscapeCheckPattern
         CHECK_VECTORS 0, 1, 2, 3, 4, 5, 6, 7
         CHECK_VECTORS 8, 9, 10, 11, 12, 13, 14, 15
         CHECK_VECTORS 16, 17, 18, 19, 20, 21, 22, 23
         CHECK_VECTORS 24, 25, 26, 27, 28, 29, 30, 31
-        LOAD_VECTORS sp
-
-        EPILOG_STACK_RESTORE
-        EPILOG_RESTORE_REG_PAIR fp, lr, #16!
-        EPILOG_RETURN
+        b       Passed
 
 Failed
         mov     w0, w16
         bl      SatoriEscapeCheckFailed
         EMIT_BREAKPOINT
+
+Passed
+        LOAD_VECTORS sp
+        and     x16, x15, #0xFFFFFFFFFFE00000   ; source region
+        ldr     x17, [fp, #16]
+
+        EPILOG_STACK_RESTORE
+        EPILOG_RESTORE_REG_PAIR fp, lr, #32!
+        EPILOG_NOP br x17
     NESTED_END SatoriEscapeCheckStub128
 
 #endif ; _DEBUG

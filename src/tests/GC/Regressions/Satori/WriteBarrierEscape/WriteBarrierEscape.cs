@@ -61,6 +61,7 @@ public static class WriteBarrierEscape
 
         for (int i = 0; i < Rounds; i++)
         {
+            StoreAndVerify<long>(holder, kind, count);
             StoreAndVerify<double>(holder, kind, count);
             StoreAndVerify<Vector128<long>>(holder, kind, count);
             StoreAndVerify<Vector256<long>>(holder, kind, count);

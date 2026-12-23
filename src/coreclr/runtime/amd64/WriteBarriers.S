@@ -762,18 +762,19 @@ LEAF_ENTRY RhpCheckedXchg, _TEXT
         jc      LOCAL_LABEL(AssignAndMarkCards_Xchg)    // source is already escaped.
 
         // this helper has the standard ABI, thus no need for SatoriEscapeStub.
-        // save only what we use after the call. this also aligns rsp.
-        push    rax
+        // save only what we use after the call.
         push    rdi
         push    rsi
+        sub     rsp, 8                        // aligns rsp
 
         // void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
         call    C_FUNC(SatoriEscapeWorker)
 
+        add     rsp, 8
         pop     rsi
         pop     rdi
-        pop     rax
 
+        mov     rax, rsi                      // the new object for the exchange
         mov     rdx, rsi
         and     rdx, 0xFFFFFFFFFFE00000       // source region
         jmp     LOCAL_LABEL(AssignAndMarkCards_Xchg)

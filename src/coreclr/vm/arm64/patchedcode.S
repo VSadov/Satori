@@ -817,15 +817,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC)        // source is already escaped.
 
-        // SatoriEscapeStub, takes src in x15 and region in x16.
-        // preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC)
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC)
+        br      x12
 LEAF_END_MARKED JIT_WriteBarrier_SATORI_DYNAMIC, _TEXT
 
 //-----------------------------------------------------------------------------
@@ -944,15 +940,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC2_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC2)        // source is already escaped.
 
-        // SatoriEscapeStub, takes src in x15 and region in x16.
-        // preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC2)
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC2)
+        br      x12
 LEAF_END_MARKED JIT_WriteBarrier_SATORI_DYNAMIC2, _TEXT
 
 //-----------------------------------------------------------------------------
@@ -1090,15 +1082,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI)        // source is already escaped.
 
-        // SatoriEscapeStub, takes src in x15 and region in x16.
-        // preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI)
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI)
+        br      x12
 LEAF_END_MARKED JIT_WriteBarrier_SATORI, _TEXT
 
 //-----------------------------------------------------------------------------
@@ -1177,14 +1165,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI2_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(Assign_SATORI2)        // source is already escaped.
 
-        // SatoriEscapeStub, takes src in x15 and region in x16.
-        // preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(Assign_SATORI2)
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        b       LOCAL_LABEL(Assign_SATORI2)
+        br      x12
 LEAF_END_MARKED JIT_WriteBarrier_SATORI2, _TEXT
 
 //-----------------------------------------------------------------------------
@@ -1300,15 +1285,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT)        // source is already escaped.
 
-        // SatoriEscapeStub, takes src in x15 and region in x16.
-        // preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT)
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT)
+        br      x12
 LEAF_END_MARKED JIT_WriteBarrier_SATORI_CONCURRENT, _TEXT
 
 //-----------------------------------------------------------------------------
@@ -1419,15 +1400,11 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT2_CheckedEntry
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2)        // source is already escaped.
 
-        // SatoriEscapeStub, takes src in x15 and region in x16.
-        // preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
-        str     x30, [sp, #-16]!
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2)
         ldr     x12, [x16, #8]
-        blr     x12
-        ldr     x30, [sp], #16
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2)
+        br      x12
 LEAF_END_MARKED JIT_WriteBarrier_SATORI_CONCURRENT2, _TEXT
 
 #endif  // FEATURE_SATORI_GC

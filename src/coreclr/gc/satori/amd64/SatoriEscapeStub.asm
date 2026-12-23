@@ -59,7 +59,7 @@ SatoriEscapeStub proc frame
         .setframe rbp, 0
         .endprolog
 
-        sub     rsp, 0A0h
+        sub     rsp, 90h
         and     rsp, -16
 
         ; the first 20h bytes are the shadow space
@@ -71,7 +71,6 @@ SatoriEscapeStub proc frame
         movdqa  [rsp + 70h], xmm5
         mov     [rsp + 80h], rcx
         mov     [rsp + 88h], rdx
-        mov     [rsp + 90h], r8
 
         call    SatoriEscapeWorker
 
@@ -83,7 +82,8 @@ SatoriEscapeStub proc frame
         movdqa  xmm5, [rsp + 70h]
         mov     rcx, [rsp + 80h]
         mov     rdx, [rsp + 88h]
-        mov     r8,  [rsp + 90h]
+        mov     r8,  rdx
+        and     r8,  0FFFFFFFFFFE00000h         ; source region
 
         lea     rsp, [rbp]
         pop     rbp
