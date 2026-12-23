@@ -53,7 +53,7 @@ public:
     SatoriRegion() = delete;
     ~SatoriRegion() = delete;
 
-    static const int MAX_LARGE_OBJ_SIZE;
+    static const size_t MAX_LARGE_OBJ_SIZE;
 
     static SatoriRegion* InitializeAt(SatoriPage* containingPage, size_t address, size_t regionSize, size_t committed, size_t used);
     void MakeBlank();

@@ -32,6 +32,7 @@
 #include "gcenv.h"
 #include "../env/gcenv.os.h"
 #include "../env/gcenv.ee.h"
+#include "SatoriObject.inl"
 #include "SatoriRegion.h"
 #include "../gceventstatus.h"
 #include "SatoriPage.h"

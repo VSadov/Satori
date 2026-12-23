@@ -51,7 +51,7 @@
 #include "SatoriPrefetchQueue.h"
 #include "SatoriWorkChunk.h"
 
-const int SatoriRegion::MAX_LARGE_OBJ_SIZE = Satori::REGION_SIZE_GRANULARITY - Satori::MIN_FREE_SIZE - offsetof(SatoriRegion, m_firstObject);
+const size_t SatoriRegion::MAX_LARGE_OBJ_SIZE = Satori::REGION_SIZE_GRANULARITY - Satori::MIN_FREE_SIZE - offsetof(SatoriRegion, m_firstObject);
 size_t SatoriRegion::s_minFreeListCapacity = Satori::REGULAR_MIN_FREELIST_CAPACITY;
 SatoriRegion::DeadBytes SatoriRegion::s_deadBytesToCount = SatoriRegion::DeadBytes::None;
 size_t SatoriRegion::s_deadBytes = 0;
@@ -1933,7 +1933,7 @@ bool SatoriRegion::ThreadLocalMark(ThreadLocalRootCache* rootCache, size_t* loca
         }
     }
 
-    _ASSERTE(escaped == this->m_escapedSize);
+    _ASSERTE(escaped == (size_t)this->m_escapedSize);
 #endif
 
     // We expect high mortality rate of Gen0 objects.
@@ -3725,7 +3725,7 @@ bool SatoriRegion::IsDemotionCandidate(bool nextGcIsFullGC)
         // We do not want more than 1/8x of gen2 ending up as a gen1 cost.
         // (we typically allow gen1 to be at least 1/8th of gen2 even if gen1 mortality is high.)
         // We also limit the number of demoted objects, since it consumes trackers.
-        if (ObjCount() > Satori::MAX_DEMOTED_OBJECTS_IN_REGION ||
+        if ((size_t)ObjCount() > Satori::MAX_DEMOTED_OBJECTS_IN_REGION ||
             Occupancy() > Satori::REGION_SIZE_GRANULARITY / 8)
         {
             return false;
@@ -4075,6 +4075,6 @@ void SatoriRegion::Verify(bool allowMarked)
     }
 
     _ASSERTE(o->Start() == End() ||
-        (Size() > Satori::REGION_SIZE_GRANULARITY) && (End() - o->Start()) < Satori::REGION_SIZE_GRANULARITY);
+        (Size() > Satori::REGION_SIZE_GRANULARITY && End() - o->Start() < Satori::REGION_SIZE_GRANULARITY));
 #endif
 }
