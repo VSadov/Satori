@@ -428,6 +428,9 @@ HRESULT SatoriGC::Initialize()
 
     SatoriUtil::Initialize();
     SatoriObject::Initialize();
+#ifdef _DEBUG
+    SatoriRegion::InitializeEscapeStub();
+#endif
     m_heap = SatoriHeap::Create(hardLimit);
     if (m_heap == nullptr || !SatoriHandlePartitioner::Initialize(m_heap->Allocator()))
     {

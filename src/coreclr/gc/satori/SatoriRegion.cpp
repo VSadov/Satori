@@ -50,6 +50,8 @@
 #include "SatoriQueue.h"
 #include "SatoriPrefetchQueue.h"
 #include "SatoriWorkChunk.h"
+#include <minipal/cpufeatures.h>
+#include <minipal/log.h>
 
 const size_t SatoriRegion::MAX_LARGE_OBJ_SIZE = Satori::REGION_SIZE_GRANULARITY - Satori::MIN_FREE_SIZE - offsetof(SatoriRegion, m_firstObject);
 size_t SatoriRegion::s_minFreeListCapacity = Satori::REGULAR_MIN_FREELIST_CAPACITY;
@@ -306,7 +308,7 @@ void SatoriRegion::MakeBlank()
     }
 
     m_ownerThreadTag = 0;
-    m_escapeFunc = EscapeFn;
+    m_escapeFunc = s_escapeStub;
     m_generation = -1;
     m_usableAtAttach = 0;
     m_allocBytesAtAttach = 0;
@@ -1720,17 +1722,84 @@ bool SatoriRegion::IsTlgcProductive(size_t allocBytes)
     return allocatedInPeriod + UsableCapacity() >= m_usableAtAttach + Satori::REGION_SIZE_GRANULARITY / 4;
 }
 
-// NB: dst is unused, it is just to avoid argument shuffle in x64 barriers
+// NB: dst is not used. On x64 it is here to avoid argument shuffle in the barriers, and on arm64 it is not even passed.
 void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
 {
     region->EscapeRecursively(src);
     if (region->m_escapedSize > Satori::MAX_ESCAPE_SIZE)
     {
         // the owner thread clears the marks and updates the history on its next allocation slow path.
-        // NB: no TLS here, see OnEscapeTrackingEnded.
+        // NB: no TLS here, see SatoriEscapeWorker.
         region->StopEscapeTrackingFromBarrier();
     }
 }
+
+// The write barriers get here through SatoriEscapeStub.
+// RhpCheckedLockCmpXchg and RhpCheckedXchg have the standard ABI and call this directly.
+//
+// The JIT assumes that a write barrier preserves all vector registers at their full width, and may keep live values in them.
+// The stub saves only what C++ code may change when it is compiled for the baseline instruction set.
+// Thus the code that is reachable from here:
+//  - must not call anything outside, such as memset, memcpy, TLS access or logging. The callee may use wider registers than
+//    the stub saves, or vzeroupper, and that would silently corrupt the live values.
+//    This is why the stores in SetEscaped and SetEscapedExtent are volatile, the compiler may turn ordinary stores
+//    into a call to memset.
+//  - must not use AVX or SVE - no intrinsics, compiler options or function attributes that allow them.
+//
+// Nothing checks this at build time. In Checked and Debug builds the barriers call a stub that checks the registers at run time.
+// (see InitializeEscapeStub)
+extern "C" void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+{
+    SatoriRegion::EscapeFn(dst, src, region);
+}
+
+#ifdef _DEBUG
+// The stubs that call SatoriEscapeStub and check that it preserves the vector registers. There is one for every register size.
+extern "C" void SatoriEscapeCheckStub128(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
+#if defined(HOST_AMD64)
+extern "C" void SatoriEscapeCheckStub256(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
+extern "C" void SatoriEscapeCheckStub512(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
+#endif
+
+// What the checking stubs put in the registers - up to 32 vectors of up to 512 bits, then 8 mask registers.
+extern "C"
+{
+    alignas(64) uint64_t g_satoriEscapeCheckPattern[32 * 8 + 8];
+}
+
+SatoriRegion::EscapeFunc SatoriRegion::s_escapeStub = SatoriEscapeStub;
+
+void SatoriRegion::InitializeEscapeStub()
+{
+    // all different, so that a register that has a part of another one is noticed too
+    for (size_t i = 0; i < ARRAY_SIZE(g_satoriEscapeCheckPattern); i++)
+    {
+        g_satoriEscapeCheckPattern[i] = (i + 1) * 0x9E3779B97F4A7C15;
+    }
+
+    s_escapeStub = SatoriEscapeCheckStub128;
+
+#if defined(HOST_AMD64)
+    int cpuFeatures = minipal_getcpufeatures();
+    if (cpuFeatures & XArchIntrinsicConstants_Avx512)
+    {
+        s_escapeStub = SatoriEscapeCheckStub512;
+    }
+    else if (cpuFeatures & XArchIntrinsicConstants_Avx)
+    {
+        s_escapeStub = SatoriEscapeCheckStub256;
+    }
+#endif
+}
+
+// The checking stubs call this when a register has changed. 0 - 31 are the vector registers, 32 + N is the mask register N.
+extern "C" void SatoriEscapeCheckFailed(int reg)
+{
+    minipal_log_print_error("Satori: the write barrier did not preserve %s register %d, see SatoriEscapeWorker\n",
+        reg < 32 ? "vector" : "mask", reg % 32);
+    GCToEEInterface::HandleFatalError(COR_E_EXECUTIONENGINE);
+}
+#endif // _DEBUG
 
 ThreadLocalCollectionOutcome SatoriRegion::ThreadLocalCollect(size_t allocBytes, bool atTlgcLimit,
     ThreadLocalCollectionData* data)

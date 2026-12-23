@@ -38,8 +38,8 @@ class SatoriObject;
 // objects are added, by then their memory is likely in cache. This helps graph traversals
 // that would otherwise stall on every discovered object when reading its size or type.
 //
-// NB: This is used on the write barrier path (escaping), thus must not use vector registers.
-//     Prefetch instructions do not, and the storage is intentionally not initialized.
+// NB: This is used on the write barrier path (escaping), which must not call anything outside. (see SatoriEscapeWorker)
+//     Thus the storage is intentionally not initialized, that could be a call to memset.
 template <int SIZE>
 class SatoriPrefetchQueue
 {

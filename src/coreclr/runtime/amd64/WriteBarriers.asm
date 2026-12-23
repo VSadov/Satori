@@ -261,6 +261,8 @@ LEAF_END RhpCheckedXchg, _TEXT
 
 else  ;FEATURE_SATORI_GC
 
+EXTERN  SatoriEscapeWorker : PROC
+
 ;
 ;   rcx - dest address 
 ;   rdx - object
@@ -433,36 +435,9 @@ ALTERNATE_ENTRY RhpAssignRefAVLocation
         bt      rax, r9
         jc      AssignAndMarkCards            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
-
-        ; save rsp, rcx, rdx, r8
-        push r9
-        push rcx
-        push rdx
-        push r8
-
-        ; also save xmm0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other xmm regs, since there is no float math or vectorizable code in there.
-        sub     rsp, 16
-        movdqa  [rsp], xmm0
-
-        ; shadow space
-        sub  rsp, 20h
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; preserves the arguments and all vector registers
         call    qword ptr [r8 + 8]
-
-        add     rsp, 20h
-
-        movdqa  xmm0, [rsp]
-        add     rsp, 16
-
-        pop     r8
-        pop     rdx
-        pop     rcx
-        pop     rsp
         jmp     AssignAndMarkCards
 LEAF_END_ALIGN64 RhpAssignRef
 
@@ -615,27 +590,23 @@ endif
         bt      r11, r9
         jc      AssignAndMarkCards            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
+        ; this helper has the standard ABI, thus no need for SatoriEscapeStub.
+        ; save only what we use after the call. this also aligns rsp.
+        push    rax
+        push    rcx
+        push    rdx
+        sub     rsp, 20h
 
-        ; save rsp, rax, rcx, rdx, r8 and have enough stack for the callee
-        push r9
-        push rax
-        push rcx
-        push rdx
-        push r8
-        sub  rsp, 28h
+        ; void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        call    SatoriEscapeWorker
 
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        call    qword ptr [r8 + 8]
-
-        add     rsp, 28h
-        pop     r8
+        add     rsp, 20h
         pop     rdx
         pop     rcx
         pop     rax
-        pop     rsp
+
+        mov     r8, rdx
+        and     r8, 0FFFFFFFFFFE00000h        ; source region
         jmp     AssignAndMarkCards
 LEAF_END RhpCheckedLockCmpXchg, _TEXT
 
@@ -786,27 +757,23 @@ endif
         bt      r11, r9
         jc      AssignAndMarkCards            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
+        ; this helper has the standard ABI, thus no need for SatoriEscapeStub.
+        ; save only what we use after the call. this also aligns rsp.
+        push    rax
+        push    rcx
+        push    rdx
+        sub     rsp, 20h
 
-        ; save rsp, rax, rcx, rdx, r8 and have enough stack for the callee
-        push r9
-        push rax
-        push rcx
-        push rdx
-        push r8
-        sub  rsp, 28h
+        ; void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        call    SatoriEscapeWorker
 
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        call    qword ptr [r8 + 8]
-
-        add     rsp, 28h
-        pop     r8
+        add     rsp, 20h
         pop     rdx
         pop     rcx
         pop     rax
-        pop     rsp
+
+        mov     r8, rdx
+        and     r8, 0FFFFFFFFFFE00000h        ; source region
         jmp     AssignAndMarkCards
 LEAF_END RhpCheckedXchg, _TEXT
 

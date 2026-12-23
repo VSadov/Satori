@@ -525,36 +525,9 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC_Patch_Label_CardTable
         bt      rax, r9
         jc      AssignAndMarkCards            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
-
-        ; save rsp, rcx, rdx, r8
-        push r9
-        push rcx
-        push rdx
-        push r8
-
-        ; also save xmm0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other xmm regs, since there is no float math or vectorizable code in there.
-        sub     rsp, 16
-        movdqa  [rsp], xmm0
-
-        ; shadow space
-        sub  rsp, 20h
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; preserves the arguments and all vector registers
         call    qword ptr [r8 + 8]
-
-        add     rsp, 20h
-
-        movdqa  xmm0, [rsp]
-        add     rsp, 16
-
-        pop     r8
-        pop     rdx
-        pop     rcx
-        pop     rsp
         jmp     AssignAndMarkCards
 LEAF_END_MARKED JIT_WriteBarrier_SATORI_DYNAMIC, _TEXT
 
@@ -673,36 +646,9 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_DYNAMIC2_Patch_Label_CardTable
         bt      rax, r9
         jc      AssignAndMarkCards            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
-
-        ; save rsp, rcx, rdx, r8
-        push r9
-        push rcx
-        push rdx
-        push r8
-
-        ; also save xmm0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other xmm regs, since there is no float math or vectorizable code in there.
-        sub     rsp, 16
-        movdqa  [rsp], xmm0
-
-        ; shadow space
-        sub  rsp, 20h
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; preserves the arguments and all vector registers
         call    qword ptr [r8 + 8]
-
-        add     rsp, 20h
-
-        movdqa  xmm0, [rsp]
-        add     rsp, 16
-
-        pop     r8
-        pop     rdx
-        pop     rcx
-        pop     rsp
         jmp     AssignAndMarkCards
 LEAF_END_MARKED JIT_WriteBarrier_SATORI_DYNAMIC2, _TEXT
 
@@ -827,36 +773,9 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_Patch_Label_CardTable
         bt      rax, r9
         jc      AssignAndMarkCards            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
-
-        ; save rsp, rcx, rdx, r8
-        push r9
-        push rcx
-        push rdx
-        push r8
-
-        ; also save xmm0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other xmm regs, since there is no float math or vectorizable code in there.
-        sub     rsp, 16
-        movdqa  [rsp], xmm0
-
-        ; shadow space
-        sub  rsp, 20h
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; preserves the arguments and all vector registers
         call    qword ptr [r8 + 8]
-
-        add     rsp, 20h
-
-        movdqa  xmm0, [rsp]
-        add     rsp, 16
-
-        pop     r8
-        pop     rdx
-        pop     rcx
-        pop     rsp
         jmp     AssignAndMarkCards
 LEAF_END_MARKED JIT_WriteBarrier_SATORI, _TEXT
 
@@ -927,36 +846,9 @@ endif
         bt      rax, r9
         jc      JustAssign            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
-
-        ; save rsp, rcx, rdx, r8
-        push r9
-        push rcx
-        push rdx
-        push r8
-
-        ; also save xmm0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other xmm regs, since there is no float math or vectorizable code in there.
-        sub     rsp, 16
-        movdqa  [rsp], xmm0
-
-        ; shadow space
-        sub  rsp, 20h
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; preserves the arguments and all vector registers
         call    qword ptr [r8 + 8]
-
-        add     rsp, 20h
-
-        movdqa  xmm0, [rsp]
-        add     rsp, 16
-
-        pop     r8
-        pop     rdx
-        pop     rcx
-        pop     rsp
         jmp     JustAssign
 LEAF_END_MARKED JIT_WriteBarrier_SATORI2, _TEXT
 
@@ -1066,36 +958,9 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT_Patch_Label_CardTable
         bt      rax, r9
         jc      AssignAndMarkCards            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
-
-        ; save rsp, rcx, rdx, r8
-        push r9
-        push rcx
-        push rdx
-        push r8
-
-        ; also save xmm0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other xmm regs, since there is no float math or vectorizable code in there.
-        sub     rsp, 16
-        movdqa  [rsp], xmm0
-
-        ; shadow space
-        sub  rsp, 20h
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; preserves the arguments and all vector registers
         call    qword ptr [r8 + 8]
-
-        add     rsp, 20h
-
-        movdqa  xmm0, [rsp]
-        add     rsp, 16
-
-        pop     r8
-        pop     rdx
-        pop     rcx
-        pop     rsp
         jmp     AssignAndMarkCards
 LEAF_END_MARKED JIT_WriteBarrier_SATORI_CONCURRENT, _TEXT
 
@@ -1200,36 +1065,9 @@ PATCH_LABEL JIT_WriteBarrier_SATORI_CONCURRENT2_Patch_Label_CardTable
         bt      rax, r9
         jc      AssignAndMarkCards            ; source is already escaped.
 
-        ; Align rsp
-        mov  r9, rsp
-        and  rsp, -16
-
-        ; save rsp, rcx, rdx, r8
-        push r9
-        push rcx
-        push rdx
-        push r8
-
-        ; also save xmm0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other xmm regs, since there is no float math or vectorizable code in there.
-        sub     rsp, 16
-        movdqa  [rsp], xmm0
-
-        ; shadow space
-        sub  rsp, 20h
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        ; preserves the arguments and all vector registers
         call    qword ptr [r8 + 8]
-
-        add     rsp, 20h
-
-        movdqa  xmm0, [rsp]
-        add     rsp, 16
-
-        pop     r8
-        pop     rdx
-        pop     rcx
-        pop     rsp
         jmp     AssignAndMarkCards
 LEAF_END_MARKED JIT_WriteBarrier_SATORI_CONCURRENT2, _TEXT
 

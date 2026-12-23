@@ -755,38 +755,12 @@ RecordEscape_SATORI_DYNAMIC
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI_DYNAMIC    ; source is already escaped.
 
-        ; because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        ; x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        ; being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        ; also save q0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        ; mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                        ; source region
-        ldr  x12, [x16, #8]                 ; EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
+        ; SatoriEscapeStub, takes src in x15 and region in x16.
+        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
+        str     x30, [sp, #-16]!
+        ldr     x12, [x16, #8]
+        blr     x12
+        ldr     x30, [sp], #16
 
         and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
         b       AssignAndMarkCards_SATORI_DYNAMIC
@@ -902,38 +876,12 @@ RecordEscape_SATORI_DYNAMIC2
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI_DYNAMIC2    ; source is already escaped.
 
-        ; because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        ; x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        ; being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        ; also save q0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        ; mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                        ; source region
-        ldr  x12, [x16, #8]                 ; EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
+        ; SatoriEscapeStub, takes src in x15 and region in x16.
+        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
+        str     x30, [sp, #-16]!
+        ldr     x12, [x16, #8]
+        blr     x12
+        ldr     x30, [sp], #16
 
         and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
         b       AssignAndMarkCards_SATORI_DYNAMIC2
@@ -1068,38 +1016,12 @@ RecordEscape_SATORI
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI        ; source is already escaped.
 
-        ; because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        ; x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        ; being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        ; also save q0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        ; mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       ; source region
-        ldr  x12, [x16, #8]                 ; EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
+        ; SatoriEscapeStub, takes src in x15 and region in x16.
+        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
+        str     x30, [sp, #-16]!
+        ldr     x12, [x16, #8]
+        blr     x12
+        ldr     x30, [sp], #16
 
         and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
         b       AssignAndMarkCards_SATORI
@@ -1175,38 +1097,12 @@ RecordEscape_SATORI2
         lsr         x17, x17, x12
         tbnz        x17, #0, Assign_SATORI2        ; source is already escaped.
 
-        ; because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        ; x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        ; being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        ; also save q0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        ; mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       ; source region
-        ldr  x12, [x16, #8]                 ; EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
+        ; SatoriEscapeStub, takes src in x15 and region in x16.
+        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
+        str     x30, [sp, #-16]!
+        ldr     x12, [x16, #8]
+        blr     x12
+        ldr     x30, [sp], #16
 
         b       Assign_SATORI2
     WRITE_BARRIER_END JIT_WriteBarrier_SATORI2
@@ -1318,38 +1214,12 @@ RecordEscape_SATORI_CONCURRENT
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI_CONCURRENT    ; source is already escaped.
 
-        ; because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        ; x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        ; being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        ; also save q0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        ; mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                        ; source region
-        ldr  x12, [x16, #8]                 ; EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
+        ; SatoriEscapeStub, takes src in x15 and region in x16.
+        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
+        str     x30, [sp, #-16]!
+        ldr     x12, [x16, #8]
+        blr     x12
+        ldr     x30, [sp], #16
 
         and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
         b       AssignAndMarkCards_SATORI_CONCURRENT
@@ -1457,38 +1327,12 @@ RecordEscape_SATORI_CONCURRENT2
         lsr         x17, x17, x12
         tbnz        x17, #0, AssignAndMarkCards_SATORI_CONCURRENT2    ; source is already escaped.
 
-        ; because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        ; x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        ; being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        ; also save q0, in case it is used for stack clearing.
-        ; Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        ; void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        ; mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                        ; source region
-        ldr  x12, [x16, #8]                 ; EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
+        ; SatoriEscapeStub, takes src in x15 and region in x16.
+        ; preserves x0-x11, x13-x15 and all vector registers, thus only lr needs saving.
+        str     x30, [sp, #-16]!
+        ldr     x12, [x16, #8]
+        blr     x12
+        ldr     x30, [sp], #16
 
         and     x16, x15, #0xFFFFFFFFFFE00000  ; source region
         b       AssignAndMarkCards_SATORI_CONCURRENT2

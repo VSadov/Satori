@@ -55,6 +55,25 @@ endif()
 
 if (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
   add_subdirectory(vxsort)
+
+  # The part of SatoriRegion.cpp that is in assembly. An object library, so that clrgc and clrgcexp share it.
+  # Cross components do not use it, and may not have an assembler for the target.
+  if (NOT CLR_CROSS_COMPONENTS_BUILD)
+    if (CLR_CMAKE_TARGET_WIN32)
+      convert_to_absolute_path(SATORI_ASM_SOURCES satori/${ARCH_SOURCES_DIR}/SatoriEscapeStub.asm)
+      if (CLR_CMAKE_HOST_ARCH_ARM64)
+        preprocess_files(SATORI_ASM_SOURCES ${SATORI_ASM_SOURCES})
+      endif()
+    else()
+      set(SATORI_ASM_SOURCES satori/${ARCH_SOURCES_DIR}/SatoriEscapeStub.S)
+    endif()
+
+    add_library(gc_satori_asm OBJECT ${SATORI_ASM_SOURCES})
+    if (CLR_CMAKE_HOST_UNIX)
+      # unixasmmacros.inc
+      target_include_directories(gc_satori_asm PRIVATE ${CLR_DIR}/pal/inc)
+    endif()
+  endif()
 endif (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
 
 if (CLR_CMAKE_TARGET_WIN32)
@@ -138,6 +157,9 @@ if(CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
     list(APPEND GC_LINK_LIBRARIES
         gc_vxsort
     )
+    if(TARGET gc_satori_asm)
+        list(APPEND GC_LINK_LIBRARIES gc_satori_asm)
+    endif()
 endif(CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
 
 

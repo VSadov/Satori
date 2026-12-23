@@ -273,7 +273,7 @@ inline void SatoriRegion::StartEscapeTrackingRelease(size_t threadTag, size_t al
 {
     _ASSERTE(m_generation == -1 || m_reusableFor == ReuseLevel::Gen0);
     _ASSERTE(!m_staleEscapeMarks);
-    m_escapeFunc = EscapeFn;
+    m_escapeFunc = s_escapeStub;
     m_ownerThreadTag = threadTag;
     m_allocBytesAtCollect = allocBytes;
     m_escapedSizeAtCollect = (uint32_t)m_escapedSize;
@@ -310,8 +310,8 @@ inline void SatoriRegion::StopEscapeTracking()
 }
 
 // Called from the write barrier when the escape budget is exceeded.
-// Clearing the marks is left to the owner thread, since the barrier does not preserve
-// vector registers and clearing the bitmap is relatively expensive.
+// Clearing the marks is left to the owner thread, since clearing the bitmap is relatively expensive,
+// and it calls memset, which the write barrier must not do. (see SatoriEscapeWorker)
 inline void SatoriRegion::StopEscapeTrackingFromBarrier()
 {
     _ASSERTE(IsEscapeTracking());
@@ -1310,10 +1310,7 @@ inline void SatoriRegion::SetEscaped(SatoriObject* o)
     // NB: the bits are cleared together when tracking stops or when GC takes over the region.
     _ASSERTE(o->SameRegion(this));
 
-    // NB: the caller has the bitmap to itself, but the stores are volatile on purpose.
-    //     This runs in the write barrier (see EscapeFn), which does not preserve vector registers, and with ordinary
-    //     stores the compiler may use them - to update the two adjacent words at once here, or to fill the range
-    //     in SetEscapedExtent. Volatile keeps the stores scalar.
+    // NB: the caller has the bitmap to itself, but the stores are volatile on purpose, see SetEscapedExtent.
     volatile size_t* bitmap = m_bitmap;
 
     size_t word = o->Start();
@@ -1352,8 +1349,8 @@ inline void SatoriRegion::SetEscapedExtent(SatoriObject* o, size_t size)
     _ASSERTE(o->SameRegion(this));
     _ASSERTE(size == o->Size());
 
-    // NB: the stores are volatile on purpose - this runs in the write barrier and must not turn into vector code
-    //     or a call to memset. (see SetEscaped)
+    // NB: the stores are volatile on purpose. This runs in the write barrier, which must not call anything outside,
+    //     and the compiler may turn ordinary stores to a range into a call to memset. (see SatoriEscapeWorker)
     volatile size_t* bitmap = m_bitmap;
 
     // bit index in the map is the index of the word in the region
