@@ -122,18 +122,17 @@ void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion*
 // RhpCheckedLockCmpXchg and RhpCheckedXchg have the standard ABI and call this directly.
 //
 // The JIT assumes that a write barrier preserves all vector registers at their full width, and may keep live values in them.
-// The stub does NOT save all of that:
-//  - on Unix it saves no vector registers, because this file is compiled without the use of them.
-//  - on Windows it saves only what C++ code may change when it is compiled for the baseline instruction set,
-//    the upper parts of the wider registers and the mask registers are not saved.
-// Thus the code that is reachable from here:
-//  - must not call anything outside of this file, such as memset, memcpy, TLS access or logging. The callee may use vector
+// The stub does NOT save them. Thus the code that is reachable from here must not change them:
+//  - It must not use vector registers. On Unix the options that this file is compiled with make sure of that, see
+//    set_satori_escape_properties in CMakeLists.txt. MSVC has no such option, but it does not need vector registers for
+//    integer math and for accessing memory word by word, so there must be nothing else here.
+//    (no floating point, no copying or clearing of structures, no loops that can be vectorized)
+//  - It must not call anything outside of this file, such as memset, memcpy, TLS access or logging. The callee may use vector
 //    registers, or vzeroupper, and that would silently corrupt the live values.
 //    This is why the stores in SetEscaped and SetEscapedExtent are volatile, the compiler may turn ordinary stores
 //    into a call to memset.
-//  - must not use AVX or SVE - no intrinsics, compiler options or function attributes that allow them.
 //
-// Calls outside are not detected at build time. In Checked and Debug builds the barriers call a stub that checks the registers
+// This is not checked at build time. In Checked and Debug builds the barriers call a stub that checks the registers
 // at run time. (see InitializeEscapeStub)
 extern "C" INLINE_ALL_CALLS void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
 {

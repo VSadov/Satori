@@ -186,7 +186,7 @@ endif ()
 #-------------------------------------
 # Compile options of the Satori code that runs in the write barriers
 #-------------------------------------
-# On Unix SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers.
+# SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers. MSVC has no option for that.
 # Every directory that builds the file must call this, since the properties of a source file apply to one directory.
 function(set_satori_escape_properties)
   if(CLR_CMAKE_HOST_UNIX)

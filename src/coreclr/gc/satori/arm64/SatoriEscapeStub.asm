@@ -31,6 +31,70 @@
 
     TEXTAREA
 
+;
+; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+;
+; The write barriers jump here when a thread-local object escapes. (see SatoriRegion::m_escapeFunc)
+; The JIT keeps values in the vector registers across a write barrier. They are not saved here, because the code that
+; this calls does not use vector registers. See SatoriEscapeWorker.
+;
+; This is not a call, so that lr stays the return address of the barrier. Thus the barrier has nothing to save, and
+; a stack walk goes from here to the caller of the barrier. The arguments are where the write barriers have them.
+; This is not callable from C++.
+;
+; On entry:
+;   x15 - src
+;   x16 - region
+;   x17 - the place in the barrier to continue from
+;   (dst is not used and is not passed)
+;
+; On exit:
+;   x0 - x11, x13 - x16, lr and all vector registers are preserved.
+;   x12 and x17 are trashed.
+;
+; The registers that need saving, other than fp and lr:
+;   x0 - x11, x13, x14 - the JIT keeps values in them across a write barrier. x14 is also the dst.
+;   x15, x17           - src and the place to continue from, the barrier needs them.
+; Those that do not:
+;   x12                - the barriers may trash it.
+;   x16                - region, it is computed from src again.
+;   x18                - it is reserved for the TEB.
+;
+    NESTED_ENTRY SatoriEscapeStub
+        PROLOG_SAVE_REG_PAIR fp, lr, #-144!
+
+        stp     x0,  x1,  [fp, #16]
+        stp     x2,  x3,  [fp, #32]
+        stp     x4,  x5,  [fp, #48]
+        stp     x6,  x7,  [fp, #64]
+        stp     x8,  x9,  [fp, #80]
+        stp     x10, x11, [fp, #96]
+        stp     x13, x14, [fp, #112]
+        stp     x15, x17, [fp, #128]
+
+        mov     x1, x15
+        mov     x2, x16
+        bl      SatoriEscapeWorker
+
+        ldp     x0,  x1,  [fp, #16]
+        ldp     x2,  x3,  [fp, #32]
+        ldp     x4,  x5,  [fp, #48]
+        ldp     x6,  x7,  [fp, #64]
+        ldp     x8,  x9,  [fp, #80]
+        ldp     x10, x11, [fp, #96]
+        ldp     x13, x14, [fp, #112]
+        ldp     x15, x17, [fp, #128]
+        and     x16, x15, #0xFFFFFFFFFFE00000   ; source region
+
+        EPILOG_RESTORE_REG_PAIR fp, lr, #144!
+        EPILOG_NOP br x17
+    NESTED_END SatoriEscapeStub
+
+#ifdef _DEBUG
+
+    EXTERN SatoriEscapeCheckFailed
+    EXTERN g_satoriEscapeCheckPattern
+
     MACRO
         STORE_VECTORS $Base
 
@@ -73,78 +137,6 @@
         ldp     q30, q31, [$Base, #(16 * 30)]
     MEND
 
-;
-; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-;
-; The write barriers jump here when a thread-local object escapes. (see SatoriRegion::m_escapeFunc)
-; The JIT keeps values in the vector registers across a write barrier, and C++ code does not preserve all of them.
-; The stub does. See SatoriEscapeWorker for what it relies on.
-;
-; This is not a call, so that lr stays the return address of the barrier. Thus the barrier has nothing to save, and
-; a stack walk goes from here to the caller of the barrier. The arguments are where the write barriers have them.
-; This is not callable from C++.
-;
-; On entry:
-;   x15 - src
-;   x16 - region
-;   x17 - the place in the barrier to continue from
-;   (dst is not used and is not passed)
-;
-; On exit:
-;   x0 - x11, x13 - x16, lr and all vector registers are preserved.
-;   x12 and x17 are trashed.
-;
-; The registers that need saving, other than fp and lr:
-;   x0 - x11, x13, x14 - the JIT keeps values in them across a write barrier. x14 is also the dst.
-;   x15, x17           - src and the place to continue from, the barrier needs them.
-;   q0 - q31           - the JIT keeps values in them across a write barrier. C++ code preserves only the lower halves of v8 - v15.
-; Those that do not:
-;   x12                - the barriers may trash it.
-;   x16                - region, it is computed from src again.
-;   x18                - it is reserved for the TEB.
-;
-; NB: Restoring a q register clears the rest of the SVE register, when SVE is wider than 128 bits. The JIT does not use SVE then,
-;     unless DOTNET_JitUseScalableVectorT is set in a Checked or Debug build.
-;
-    NESTED_ENTRY SatoriEscapeStub
-        PROLOG_SAVE_REG_PAIR fp, lr, #-144!
-
-        stp     x0,  x1,  [fp, #16]
-        stp     x2,  x3,  [fp, #32]
-        stp     x4,  x5,  [fp, #48]
-        stp     x6,  x7,  [fp, #64]
-        stp     x8,  x9,  [fp, #80]
-        stp     x10, x11, [fp, #96]
-        stp     x13, x14, [fp, #112]
-        stp     x15, x17, [fp, #128]
-        sub     sp, sp, #512
-        STORE_VECTORS sp
-
-        mov     x1, x15
-        mov     x2, x16
-        bl      SatoriEscapeWorker
-
-        LOAD_VECTORS sp
-        ldp     x0,  x1,  [fp, #16]
-        ldp     x2,  x3,  [fp, #32]
-        ldp     x4,  x5,  [fp, #48]
-        ldp     x6,  x7,  [fp, #64]
-        ldp     x8,  x9,  [fp, #80]
-        ldp     x10, x11, [fp, #96]
-        ldp     x13, x14, [fp, #112]
-        ldp     x15, x17, [fp, #128]
-        and     x16, x15, #0xFFFFFFFFFFE00000   ; source region
-
-        EPILOG_STACK_RESTORE
-        EPILOG_RESTORE_REG_PAIR fp, lr, #144!
-        EPILOG_NOP br x17
-    NESTED_END SatoriEscapeStub
-
-#ifdef _DEBUG
-
-    EXTERN SatoriEscapeCheckFailed
-    EXTERN g_satoriEscapeCheckPattern
-
 ; Trashes x16 and x17.
     MACRO
         CHECK_VECTOR $N
@@ -179,6 +171,9 @@
 ; preserve the vector registers. The registers are filled with a pattern (g_satoriEscapeCheckPattern) for the call,
 ; since a change of a register that the caller does not use would not be noticed otherwise.
 ; The entry and exit conditions are the same as for SatoriEscapeStub.
+;
+; NB: Loading a q register clears the rest of the SVE register, when SVE is wider than 128 bits. The JIT does not use SVE then,
+;     unless DOTNET_JitUseScalableVectorT is set.
 ;
     NESTED_ENTRY SatoriEscapeCheckStub128
         PROLOG_SAVE_REG_PAIR fp, lr, #-32!

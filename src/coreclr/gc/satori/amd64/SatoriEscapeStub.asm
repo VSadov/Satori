@@ -34,8 +34,8 @@ _TEXT   segment para 'CODE'
 ; void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
 ;
 ; The write barriers call this when a thread-local object escapes. (see SatoriRegion::m_escapeFunc)
-; The JIT keeps values in the vector registers across a write barrier, and C++ code does not preserve all of them.
-; The stub does, thus the barriers have nothing to save. See SatoriEscapeWorker for what it relies on.
+; The JIT keeps values in the vector registers across a write barrier. They are not saved here, because the code that
+; this calls does not use vector registers. See SatoriEscapeWorker.
 ;
 ; On entry:
 ;   rcx - dst
@@ -44,11 +44,8 @@ _TEXT   segment para 'CODE'
 ;   The stack may be misaligned by 8 bytes.
 ;
 ; On exit:
-;   rcx, rdx, r8 and all vector registers are preserved. (xmm6-xmm15 are nonvolatile)
+;   rcx, rdx, r8 and all vector registers are preserved.
 ;   rax, r9, r10, r11 are trashed.
-;
-; NB: The upper parts of the vector registers are not saved, they stay as they are only because nothing here writes to
-;     them. That is why the registers are restored with an SSE instruction. A VEX-encoded one zeroes the upper part.
 ;
         align   16
         public  SatoriEscapeStub
@@ -59,29 +56,15 @@ SatoriEscapeStub proc frame
         .setframe rbp, 0
         .endprolog
 
-        sub     rsp, 90h
+        push    rcx
+        push    rdx
+        sub     rsp, 20h                        ; shadow space
         and     rsp, -16
-
-        ; the first 20h bytes are the shadow space
-        movdqa  [rsp + 20h], xmm0
-        movdqa  [rsp + 30h], xmm1
-        movdqa  [rsp + 40h], xmm2
-        movdqa  [rsp + 50h], xmm3
-        movdqa  [rsp + 60h], xmm4
-        movdqa  [rsp + 70h], xmm5
-        mov     [rsp + 80h], rcx
-        mov     [rsp + 88h], rdx
 
         call    SatoriEscapeWorker
 
-        movdqa  xmm0, [rsp + 20h]
-        movdqa  xmm1, [rsp + 30h]
-        movdqa  xmm2, [rsp + 40h]
-        movdqa  xmm3, [rsp + 50h]
-        movdqa  xmm4, [rsp + 60h]
-        movdqa  xmm5, [rsp + 70h]
-        mov     rcx, [rsp + 80h]
-        mov     rdx, [rsp + 88h]
+        mov     rcx, [rbp - 8]
+        mov     rdx, [rbp - 10h]
         mov     r8,  rdx
         and     r8,  0FFFFFFFFFFE00000h         ; source region
 
