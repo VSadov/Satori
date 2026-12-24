@@ -26,8 +26,17 @@
 
 // What the write barriers run when an object escapes. It must not change vector registers, see SatoriEscapeWorker.
 
+// This file must compile to the same code in Checked and Release builds. Only Checked and Debug builds check the registers, and
+// that says nothing about Release if the code there is different.
+// Asserts would make it different. An assert is a call, and compilers do not vectorize a loop that has calls.
+// Thus Checked builds have no asserts here, unless they are enabled below. Debug builds are not optimized and keep the asserts.
+//#define SATORI_ESCAPE_ASSERTS
+#if defined(BUILDENV_CHECKED) && !defined(SATORI_ESCAPE_ASSERTS)
+#define _ASSERTE(expr) ((void)0)
+#endif
+
 // When an inline function is not inlined, the linker keeps one copy of it, which may come from a file that is compiled in
-// the regular way. Thus always inline the member functions that come from the headers, even when optimizations are disabled.
+// another way. Thus always inline the member functions that come from the headers.
 // (other functions are not a concern, those that are used here just compute an integer or access one)
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((always_inline)), apply_to = function(is_member))
@@ -35,7 +44,9 @@
 #elif defined(__GNUC__)
 #define INLINE_ALL_CALLS __attribute__((flatten))
 #else
-#define INLINE_ALL_CALLS
+// NB: this must be the first thing in the declaration. MSVC ignores it otherwise, without a warning.
+//     It has no effect in Debug builds, but there all files are compiled in the same way.
+#define INLINE_ALL_CALLS [[msvc::flatten]]
 #endif
 
 #include "common.h"
@@ -58,13 +69,17 @@
 // Escapes everything reachable from an escaped object.
 // NB: not inlined, so that the queue (and the stack protection that comes with a local array)
 //     is not on the more common paths in EscapeRecursively.
-NOINLINE INLINE_ALL_CALLS void SatoriRegion::EscapeReachable(SatoriObject* o)
+INLINE_ALL_CALLS NOINLINE void SatoriRegion::EscapeReachable(SatoriObject* o)
 {
     // now recursively mark all the objects reachable from escaped object.
     ThreadLocalPrefetchQueue queue;
     while (true)
     {
         _ASSERTE(IsEscaped(o));
+        // NB: The overload without the size also removes the tag of the Java bridge from the method table.
+        //     Release builds typically do not have that code, and there are no tags when mutators run.
+        // NB: Computing the size in the argument list would make Debug builds copy the lambda, on arm64 via a vector register.
+        size_t objSize = o->Size();
         o->ForEachObjectRef(
             [&](SatoriObject** ref)
             {
@@ -83,7 +98,8 @@ NOINLINE INLINE_ALL_CALLS void SatoriRegion::EscapeReachable(SatoriObject* o)
                         PushToMarkStackIfHasPointers(oldest);
                     }
                 }
-            }
+            },
+            objSize
         );
 
         o = PopFromMarkStack();
@@ -107,7 +123,7 @@ NOINLINE INLINE_ALL_CALLS void SatoriRegion::EscapeReachable(SatoriObject* o)
 }
 
 // NB: dst is not used. On x64 it is here to avoid argument shuffle in the barriers, and on arm64 it is not even passed.
-void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+inline void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
 {
     region->EscapeRecursively(src);
     if (region->m_escapedSize > Satori::MAX_ESCAPE_SIZE)
