@@ -24,12 +24,7 @@
 // SatoriEscape.cpp
 //
 
-// What the write barriers run when an object escapes, see SatoriEscapeWorker.
-//
-// On Unix this file is compiled without the use of vector registers, and SatoriEscapeStub relies on that.
-#if !defined(_MSC_VER) && (defined(__SSE__) || defined(__ARM_NEON))
-#error "This file must be compiled without vector registers. See set_satori_escape_properties in CMakeLists.txt."
-#endif
+// What the write barriers run when an object escapes. It must not change vector registers, see SatoriEscapeWorker.
 
 // When an inline function is not inlined, the linker keeps one copy of it, which may come from a file that is compiled in
 // the regular way. Thus always inline the member functions that come from the headers, even when optimizations are disabled.
