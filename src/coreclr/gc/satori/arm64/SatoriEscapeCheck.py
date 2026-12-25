@@ -41,7 +41,10 @@ VECTOR_REGISTER = re.compile(r"(?<![\w@?$])[vqdshbzp]\d+(?![\w@?$])")
 CALL = re.compile(r"b[lr]*\s+(?!\$)(.+)")
 
 # The functions that check the stack use only general registers. After a failed assert the registers do not matter.
-ALLOWED_CALL = re.compile(r"\?EscapeReachable@SatoriRegion@@|__security_(push|pop)_cookie$|DbgAssertDialog$|_CrtDbgReportW$|_wassert$")
+ALLOWED_CALL = r"__security_(push|pop)_cookie$|DbgAssertDialog$|_CrtDbgReportW$|_wassert$"
+
+# Debug builds check the stack more (/RTC1) and contain the code for includeCollectibleAllocator, which is false here.
+ALLOWED_CALL_IN_DEBUG = ALLOWED_CALL + r"|_RTC_CheckStackVars$|__RTC_memset$|\?GetLoaderAllocatorObjectForGC@GCToEEInterface@@"
 
 
 def fail(message):
@@ -63,6 +66,8 @@ def disassemble(linker, obj):
 
 
 linker, config, obj = sys.argv[1:]
+debug = config.lower() == "debug"
+allowed_call = ALLOWED_CALL_IN_DEBUG if debug else ALLOWED_CALL
 functions = disassemble(linker, obj)
 
 # SatoriEscapeWorker and everything in this file that it calls
@@ -73,12 +78,14 @@ for name in reachable:
             fail(f"{name} uses a vector register: {instruction}")
 
         call = CALL.match(instruction)
-        if call:
+        if call and not re.match(allowed_call, call[1]):
             target = call[1]
-            # Nothing is inlined in Debug builds, thus there only the registers are checked.
-            if config.lower() != "debug" and not ALLOWED_CALL.match(target):
+            if target not in functions:
+                fail(f"{name} calls something outside of this file: {target}")
+            # Nothing is inlined in Debug builds.
+            if not debug and not target.startswith("?EscapeReachable@SatoriRegion@@"):
                 fail(f"{name} has a call that is not inlined: {target}")
-            if target in functions and target not in reachable:
+            if target not in reachable:
                 reachable.append(target)
 
 # There is always at least EscapeReachable. If not, there is no code in the file, or it was not recognized.
