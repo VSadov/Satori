@@ -186,8 +186,8 @@ endif ()
 #-------------------------------------
 # Compile options of the Satori code that runs in the write barriers
 #-------------------------------------
-# SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers. MSVC has no option for that, so its code is checked,
-# see check_satori_escape_code.
+# SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers. MSVC has no option for that, we can only check its
+# code, see check_satori_escape_code.
 # Every directory that builds the file must call this, since the properties of a source file apply to one directory.
 function(set_satori_escape_properties)
   if(CLR_CMAKE_HOST_UNIX)
@@ -213,17 +213,28 @@ endfunction()
 # NB: not inside of the function, since NativeAOT turns ARCH_SOURCES_DIR into an absolute path.
 set(SATORI_ESCAPE_CHECK ${CLR_DIR}/gc/satori/${ARCH_SOURCES_DIR}/SatoriEscapeCheck.py)
 
-# Before targetName is linked, checks that MSVC did not use vector registers in SatoriEscape.cpp.
-# objectTargetName is the target that compiles the file, which may be the same target.
+# Before targetName is linked, checks that the code of SatoriEscape.cpp does not use vector registers and does not call
+# anything that may use them. objectTargetName is the target that compiles the file, which may be the same target.
 function(check_satori_escape_code targetName objectTargetName)
   # With sanitizers every memory access is a call, so the check would always fail.
-  if(MSVC AND NOT CLR_CMAKE_ENABLE_SANITIZERS)
-    include(FindPython)
-    add_custom_command(TARGET ${targetName} PRE_LINK
-      COMMAND ${Python_EXECUTABLE} ${SATORI_ESCAPE_CHECK} ${CMAKE_LINKER} $<CONFIG>
-        "$<FILTER:$<TARGET_OBJECTS:${objectTargetName}>,INCLUDE,SatoriEscape\\.(cpp\\.)?obj$>"
-      VERBATIM)
+  if(CLR_CMAKE_ENABLE_SANITIZERS OR NOT (CLR_CMAKE_HOST_ARCH_AMD64 OR CLR_CMAKE_HOST_ARCH_ARM64))
+    return()
   endif()
+
+  if(MSVC)
+    set(DISASSEMBLER ${CMAKE_LINKER})
+  elseif(CMAKE_OBJDUMP)
+    set(DISASSEMBLER ${CMAKE_OBJDUMP})
+  else()
+    message(WARNING "objdump is not found, the code of SatoriEscape.cpp in ${targetName} will not be checked.")
+    return()
+  endif()
+
+  include(FindPython)
+  add_custom_command(TARGET ${targetName} PRE_LINK
+    COMMAND ${Python_EXECUTABLE} ${SATORI_ESCAPE_CHECK} ${DISASSEMBLER} $<CONFIG>
+      "$<FILTER:$<TARGET_OBJECTS:${objectTargetName}>,INCLUDE,SatoriEscape\\.(cpp\\.)?o(bj)?$>"
+    VERBATIM)
 endfunction()
 
 if(NOT CLR_CROSS_COMPONENTS_BUILD)

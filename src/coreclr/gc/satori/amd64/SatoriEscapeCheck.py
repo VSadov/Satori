@@ -24,11 +24,12 @@
 # SatoriEscapeCheck.py
 #
 
-# SatoriEscapeCheck.py <link.exe> <configuration> <object file of SatoriEscape.cpp>
+# SatoriEscapeCheck.py <link.exe or objdump> <configuration> <object file of SatoriEscape.cpp>
 #
-# Fails the build if the code that the write barriers run when an object escapes may change vector registers.
-# This is for MSVC, which has no option to not use them. See the comments at SatoriEscapeWorker.
+# Fails the build if the code that the write barriers run when an object escapes may change vector registers, because it uses
+# them, or because it calls something that is not in the file. See the comments at SatoriEscapeWorker.
 
+import os
 import re
 import subprocess
 import sys
@@ -36,14 +37,12 @@ import sys
 # The k registers are the AVX-512 masks. vzeroupper and vzeroall change the registers without naming them.
 VECTOR_REGISTER = re.compile(r"(?<![\w@?$])([xyz]mm\d+|k[0-7]|vzero\w+)(?![\w@?$])")
 
-# A call or a jump to another function. In the same function the target is an address or a label, which starts with $.
-CALL = re.compile(r"(?:call|j\w+)\s+(?![0-9A-F]{16}$|\$)(.+)")
+# A call or a jump to a function. Jumps inside of the function go to an address or to a label, which starts with $.
+CALL = re.compile(r"(?:(?:bnd|data16|notrack|rex\S*) )*(?:callq? |j\w+ (?![0-9A-F]{16}$|0x|\$))(.+)")
 
-# The function that checks the stack uses only general registers. After a failed assert the registers do not matter.
-ALLOWED_CALL = r"__security_check_cookie$|DbgAssertDialog$|_CrtDbgReportW$|_wassert$"
-
-# Debug builds check the stack more (/RTC1) and contain the code for includeCollectibleAllocator, which is false here.
-ALLOWED_CALL_IN_DEBUG = ALLOWED_CALL + r"|_RTC_CheckStackVars$|\?GetLoaderAllocatorObjectForGC@GCToEEInterface@@"
+# EscapeReachable is not inlined on purpose. Clang may also not inline the lambda in it.
+# Compilers may move unlikely code into .cold functions.
+NOT_INLINED = r"\?EscapeReachable@SatoriRegion@@|_+Z+N12SatoriRegion15EscapeReachable|_?SatoriEscapeWorker\.cold"
 
 
 def fail(message):
@@ -53,40 +52,91 @@ def fail(message):
     sys.exit(f"SatoriEscape.cpp : error : {message} (see the comments at SatoriEscapeWorker)")
 
 
-def disassemble(linker, obj):
-    dump = subprocess.run([linker, "/dump", "/nologo", "/disasm:nobytes", obj], stdout=subprocess.PIPE, check=True).stdout
+def run(*command):
+    # objdump translates its output in other locales.
+    env = {**os.environ, "LC_ALL": "C"}
+    return subprocess.run(command, stdout=subprocess.PIPE, check=True, env=env).stdout.decode("utf-8", "replace")
+
+
+# Returns a dictionary: function -> list of its instructions. In those that call functions, the target is a name.
+# This is for link.exe, and for objdump with Mach-O files. They show the names in the instructions.
+def disassemble(*command):
     functions = {}
-    for line in dump.decode("ascii", "replace").splitlines():
+    for line in run(*command).splitlines():
         if re.match(r"[^\s$].*:$", line):
             code = functions.setdefault(re.split("[ :]", line)[0], [])
-        elif re.match(r"  [0-9A-F]{16}: ", line):
-            code.append(" ".join(line[20:].split()))
+        elif re.match(r"\s+[0-9A-Fa-f]+:\s", line):
+            # The comments, which only objdump has, may contain the text of an assert.
+            code.append(" ".join(line.split(":", 1)[1].split("##")[0].split()))
     return functions
 
 
-linker, config, obj = sys.argv[1:]
-debug = config.lower() == "debug"
-allowed_call = ALLOWED_CALL_IN_DEBUG if debug else ALLOWED_CALL
-functions = disassemble(linker, obj)
+# The same for objdump with ELF files, where the names are in the relocations.
+def disassemble_elf(objdump, obj):
+    dump = run(objdump, "-d", "-r", "--no-show-raw-insn", obj)
+    # Calls to a local function refer to its section. There is one function per section, see -ffunction-sections.
+    sections = dict(re.findall(r"^Disassembly of section (.+):\s+[0-9a-f]+ <(.+)>:$", dump, re.MULTILINE))
+    functions = {}
+    for line in dump.splitlines():
+        function = re.match(r"[0-9a-f]+ <(.+)>:$", line)
+        relocation = re.match(r"\s+[0-9a-f]+:\s+[A-Z]\w+\s+(.+?)([+-]0x[0-9a-f]+)?$", line)
+        instruction = re.match(r"\s+[0-9a-f]+:\s+(.+)", line)
+        if function:
+            code = functions.setdefault(function[1], [])
+        elif relocation:
+            # The actual target of the previous instruction, if that is a call.
+            if CALL.match(code[-1]):
+                code[-1] = "call " + sections.get(relocation[1], relocation[1])
+        elif instruction:
+            # address <function+offset> -> function
+            code.append(re.sub(r"(0x)?[0-9a-f]+ <(.+?)(\+0x[0-9a-f]+)?>$", r"\2", " ".join(instruction[1].split())))
+    return functions
 
-# SatoriEscapeWorker and everything in this file that it calls
-reachable = ["SatoriEscapeWorker"]
+
+tool, config, obj = sys.argv[1:]
+debug = config.lower() == "debug"
+release = config.lower() not in ("debug", "checked")
+
+# These calls are allowed:
+# - Checks of the stack use only general registers.
+# - Nothing throws here, so the code that cleans up after an exception never runs.
+# - After a failed assert the registers do not matter.
+# - Debug builds contain the code for includeCollectibleAllocator, which is false here. In clrgc it is a virtual call.
+if os.path.basename(tool).lower() == "link.exe":
+    functions = disassemble(tool, "/dump", "/nologo", "/disasm:nobytes", obj)
+    allowed_call = r"__security_check_cookie$|DbgAssertDialog$|_CrtDbgReportW$|_wassert$"
+    if debug:
+        allowed_call += r"|_RTC_CheckStackVars$|\?GetLoaderAllocatorObjectForGC@GCToEEInterface@@"
+else:
+    with open(obj, "rb") as file:
+        mach_o = file.read(4) == b"\xcf\xfa\xed\xfe"
+    if mach_o:
+        functions = disassemble(tool, "--macho", "-d", "--no-show-raw-insn", obj)
+    else:
+        functions = disassemble_elf(tool, obj)
+    allowed_call = r"_+(stack_chk_fail|Unwind_Resume)$"
+    if not release:
+        allowed_call += r"|_?(GetCurrentProcessId|fprintf|__fprintf_chk|DebugBreak)$|_+assert\w*$|_+Z6Assert"
+    if debug:
+        allowed_call += r"|_+ZN15GCToEEInterface29GetLoaderAllocatorObjectForGC|\*\w+\(%"
+
+# SatoriEscapeWorker and everything in this file that it calls (on Apple platforms the name has one more _)
+reachable = [name for name in functions if name.lstrip("_") == "SatoriEscapeWorker"]
 for name in reachable:
-    for instruction in functions.get(name, []):
+    for instruction in functions[name]:
         if VECTOR_REGISTER.search(instruction):
             fail(f"{name} uses a vector register: {instruction}")
 
         call = CALL.match(instruction)
-        if call and not re.match(allowed_call, call[1]):
+        if call and call[1] not in reachable and not re.match(allowed_call, call[1]):
             target = call[1]
             if target not in functions:
                 fail(f"{name} calls something outside of this file: {target}")
-            # Nothing is inlined in Debug builds.
-            if not debug and not target.startswith("?EscapeReachable@SatoriRegion@@"):
+            # Little is inlined in Debug builds.
+            if not debug and not re.match(NOT_INLINED, target):
                 fail(f"{name} has a call that is not inlined: {target}")
-            if target not in reachable:
-                reachable.append(target)
+            reachable.append(target)
 
 # There is always at least EscapeReachable. If not, there is no code in the file, or it was not recognized.
-if len(reachable) == 1:
+if len(reachable) < 2:
     fail(f"cannot find the code in {obj}")

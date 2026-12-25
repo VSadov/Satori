@@ -27,17 +27,16 @@
 // What the write barriers run when an object escapes. It must not change vector registers, see SatoriEscapeWorker.
 
 // When an inline function is not inlined, the linker keeps one copy of it, which may come from a file that is compiled in
-// the regular way. Thus always inline the member functions that come from the headers, even when optimizations are disabled.
-// (other functions are not a concern, those that are used here just compute an integer or access one)
+// the regular way, and SatoriEscapeCheck.py does not see that copy. Thus always inline the member functions that come from
+// the headers. (other functions are not a concern, those that are used here just compute an integer or access one)
+// NB: In Debug builds only clang does this.
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((always_inline)), apply_to = function(is_member))
 #define INLINE_ALL_CALLS
 #elif defined(__GNUC__)
 #define INLINE_ALL_CALLS __attribute__((flatten))
 #else
-// This is for SatoriEscapeCheck, which sees only the code that is in this file.
 // NB: this must be the first thing in the declaration. MSVC ignores it otherwise, without a warning.
-//     It has no effect in Debug builds.
 #define INLINE_ALL_CALLS [[msvc::flatten]]
 #endif
 
@@ -136,7 +135,7 @@ void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion*
 //    into a call to memset.
 //
 // What checks this:
-//  - With MSVC the build fails if the code here does not follow these rules, see SatoriEscapeCheck.py.
+//  - The build fails if the code here does not follow these rules, see SatoriEscapeCheck.py.
 //    (in Checked and Release builds also if it calls an inline function instead of inlining it, see INLINE_ALL_CALLS)
 //  - In Checked and Debug builds the barriers call a stub that checks the registers at run time, see InitializeEscapeStub.
 extern "C" INLINE_ALL_CALLS void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
