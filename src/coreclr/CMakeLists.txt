@@ -209,14 +209,18 @@ function(set_satori_escape_properties)
   endif()
 endfunction()
 
+# Every architecture has its own script for the check, next to its SatoriEscapeStub.
+# NB: not inside of the function, since NativeAOT turns ARCH_SOURCES_DIR into an absolute path.
+set(SATORI_ESCAPE_CHECK ${CLR_DIR}/gc/satori/${ARCH_SOURCES_DIR}/SatoriEscapeCheck.py)
+
 # Before targetName is linked, checks that MSVC did not use vector registers in SatoriEscape.cpp.
 # objectTargetName is the target that compiles the file, which may be the same target.
 function(check_satori_escape_code targetName objectTargetName)
   # With sanitizers every memory access is a call, so the check would always fail.
-  if(MSVC AND NOT CLR_CMAKE_ENABLE_SANITIZERS AND (CLR_CMAKE_HOST_ARCH_AMD64 OR CLR_CMAKE_HOST_ARCH_ARM64))
+  if(MSVC AND NOT CLR_CMAKE_ENABLE_SANITIZERS)
     include(FindPython)
     add_custom_command(TARGET ${targetName} PRE_LINK
-      COMMAND ${Python_EXECUTABLE} ${CLR_DIR}/gc/satori/SatoriEscapeCheck.py ${CMAKE_LINKER} $<CONFIG>
+      COMMAND ${Python_EXECUTABLE} ${SATORI_ESCAPE_CHECK} ${CMAKE_LINKER} $<CONFIG>
         "$<FILTER:$<TARGET_OBJECTS:${objectTargetName}>,INCLUDE,SatoriEscape\\.(cpp\\.)?obj$>"
       VERBATIM)
   endif()

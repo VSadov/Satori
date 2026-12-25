@@ -33,14 +33,15 @@ import re
 import subprocess
 import sys
 
-# x64: xmm, ymm, zmm, k and vzeroupper; arm64: v and the names of its parts, z, p
-VECTOR_REGISTER = re.compile(r"(?<![\w@?$])([xyz]mm\d+|k[0-7]|vzero\w+|[bdhpqsvz]\d+)(?![\w@?$])")
+# v, its parts (q, d, s, h, b) and the SVE registers (z, p)
+VECTOR_REGISTER = re.compile(r"(?<![\w@?$])[vqdshbzp]\d+(?![\w@?$])")
 
-# A call or a jump. The target is an address or a $L label when it is in the same function.
-CALL = re.compile(r"(?:call|j\w+|b[lr]*)\s+(?![0-9A-F]{16}$|\$L)(.+)")
+# A call or a jump to another function. In the same function the target is a label, which starts with $.
+# (conditional branches always stay in the same function)
+CALL = re.compile(r"b[lr]*\s+(?!\$)(.+)")
 
 # The functions that check the stack use only general registers. After a failed assert the registers do not matter.
-ALLOWED_CALL = re.compile(r"\?EscapeReachable@SatoriRegion@@|__security_\w+_cookie$|DbgAssertDialog$|_CrtDbgReportW$|_wassert$")
+ALLOWED_CALL = re.compile(r"\?EscapeReachable@SatoriRegion@@|__security_(push|pop)_cookie$|DbgAssertDialog$|_CrtDbgReportW$|_wassert$")
 
 
 def fail(message):
