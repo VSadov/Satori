@@ -40,7 +40,7 @@ VECTOR_REGISTER = re.compile(r"(?<![\w@?$])([xyz]mm\d+|k[0-7]|vzero\w+|[bdhpqsvz
 CALL = re.compile(r"(?:call|j\w+|b[lr]*)\s+(?![0-9A-F]{16}$|\$L)(.+)")
 
 # The functions that check the stack use only general registers. After a failed assert the registers do not matter.
-ALLOWED_CALL = re.compile(r"\?EscapeReachable@SatoriRegion@@|__security_\w+_cookie$|DbgAssertDialog$|_CrtDbgReportW$")
+ALLOWED_CALL = re.compile(r"\?EscapeReachable@SatoriRegion@@|__security_\w+_cookie$|DbgAssertDialog$|_CrtDbgReportW$|_wassert$")
 
 
 def fail(message):

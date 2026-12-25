@@ -42,8 +42,7 @@ FORCEINLINE size_t SatoriObject::Size()
     if (mt->HasComponentSize())
     {
         size += (size_t)((ArrayBase*)this)->GetNumComponents() * mt->RawGetComponentSize();
-        // NB: not ALIGN_UP, it has asserts that SatoriEscape.cpp cannot turn off.
-        size = (size + Satori::OBJECT_ALIGNMENT - 1) & ~(Satori::OBJECT_ALIGNMENT - 1);
+        size = ALIGN_UP(size, Satori::OBJECT_ALIGNMENT);
     }
 
     return size;
