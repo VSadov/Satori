@@ -191,11 +191,17 @@ endif ()
 # Every directory that builds the file must call this, since the properties of a source file apply to one directory.
 function(set_satori_escape_properties)
   if(CLR_CMAKE_HOST_UNIX)
-    if(CLR_CMAKE_HOST_ARCH_AMD64)
-      # -mgeneral-regs-only would disable x87 as well, clang cannot compile <cmath> then.
-      set(NO_VECTOR_REGISTERS -mno-sse)
-    elseif(CLR_CMAKE_HOST_ARCH_ARM64)
-      set(NO_VECTOR_REGISTERS -mgeneral-regs-only)
+    if(CLR_CMAKE_HOST_ARCH_AMD64 OR CLR_CMAKE_HOST_ARCH_ARM64)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # The options that disable the registers would also disable types that <math.h> may use (_Float16 in macOS SDKs,
+        # NEON types in glibc). This one only keeps the compiler from using the registers when the code does not ask for it.
+        set(NO_VECTOR_REGISTERS -mno-implicit-float)
+      elseif(CLR_CMAKE_HOST_ARCH_AMD64)
+        # GCC does not have -mno-implicit-float.
+        set(NO_VECTOR_REGISTERS -mno-sse)
+      else()
+        set(NO_VECTOR_REGISTERS -mgeneral-regs-only)
+      endif()
     endif()
 
     # A precompiled header can be used only with the options that it was compiled with.

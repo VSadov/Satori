@@ -125,9 +125,9 @@ void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion*
 //
 // The JIT assumes that a write barrier preserves all vector registers at their full width, and may keep live values in them.
 // The stub does NOT save them. Thus the code that is reachable from here must not change them:
-//  - It must not use vector registers. On Unix the options that this file is compiled with make sure of that, see
-//    set_satori_escape_properties in CMakeLists.txt. MSVC has no such option, but it does not need vector registers for
-//    integer math and for accessing memory word by word, so there must be nothing else here.
+//  - It must not use vector registers. On Unix the options that this file is compiled with keep the compiler from using them
+//    on its own, see set_satori_escape_properties in CMakeLists.txt. MSVC has no such option, but it does not need vector
+//    registers for integer math and for accessing memory word by word, so there must be nothing else here.
 //    (no floating point, no copying or clearing of structures, no loops that can be vectorized)
 //  - It must not call anything outside of this file, such as memset, memcpy, TLS access or logging. The callee may use vector
 //    registers, or vzeroupper, and that would silently corrupt the live values.
