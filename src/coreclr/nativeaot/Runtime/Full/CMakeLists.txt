@@ -106,6 +106,7 @@ if(FEATURE_PERFTRACING)
   add_dependencies(Runtime.WorkstationGC aot_eventing_headers)
 endif()
 target_link_libraries(Runtime.WorkstationGC PRIVATE aotminipal nativeaot_cdac_contract_descriptor)
+check_satori_escape_code(Runtime.WorkstationGC Runtime.WorkstationGC)
 
 add_library(Runtime.ServerGC STATIC
     ${COMMON_RUNTIME_SOURCES}
@@ -116,6 +117,7 @@ if(FEATURE_PERFTRACING)
   add_dependencies(Runtime.ServerGC aot_eventing_headers)
 endif()
 target_link_libraries(Runtime.ServerGC PRIVATE aotminipal nativeaot_cdac_contract_descriptor)
+check_satori_escape_code(Runtime.ServerGC Runtime.ServerGC)
 add_library(standalonegc-disabled STATIC ${STANDALONEGC_DISABLED_SOURCES})
 if(FEATURE_PERFTRACING)
   add_dependencies(standalonegc-disabled aot_eventing_headers)

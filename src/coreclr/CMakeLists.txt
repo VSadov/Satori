@@ -186,7 +186,8 @@ endif ()
 #-------------------------------------
 # Compile options of the Satori code that runs in the write barriers
 #-------------------------------------
-# SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers. MSVC has no option for that.
+# SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers. MSVC has no option for that, so its code is checked,
+# see check_satori_escape_code.
 # The file must also compile to the same code in Checked and Release builds, see the comments there.
 # Every directory that builds the file must call this, since the properties of a source file apply to one directory.
 function(set_satori_escape_properties)
@@ -212,6 +213,19 @@ function(set_satori_escape_properties)
   set_source_files_properties(${CLR_DIR}/gc/satori/SatoriEscape.cpp PROPERTIES
     SKIP_PRECOMPILE_HEADERS ON
     COMPILE_OPTIONS "${ESCAPE_OPTIONS}")
+endfunction()
+
+# Before targetName is linked, checks that MSVC did not use vector registers in SatoriEscape.cpp.
+# objectTargetName is the target that compiles the file, which may be the same target.
+function(check_satori_escape_code targetName objectTargetName)
+  # With sanitizers every memory access is a call, so the check would always fail.
+  if(MSVC AND NOT CLR_CMAKE_ENABLE_SANITIZERS AND (CLR_CMAKE_HOST_ARCH_AMD64 OR CLR_CMAKE_HOST_ARCH_ARM64))
+    include(FindPython)
+    add_custom_command(TARGET ${targetName} PRE_LINK
+      COMMAND ${Python_EXECUTABLE} ${CLR_DIR}/gc/satori/SatoriEscapeCheck.py ${CMAKE_LINKER} $<CONFIG>
+        "$<FILTER:$<TARGET_OBJECTS:${objectTargetName}>,INCLUDE,SatoriEscape\\.(cpp\\.)?obj$>"
+      VERBATIM)
+  endif()
 endfunction()
 
 if(NOT CLR_CROSS_COMPONENTS_BUILD)

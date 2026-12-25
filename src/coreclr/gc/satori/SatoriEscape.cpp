@@ -26,8 +26,8 @@
 
 // What the write barriers run when an object escapes. It must not change vector registers, see SatoriEscapeWorker.
 
-// This file must compile to the same code in Checked and Release builds. Only Checked and Debug builds check the registers, and
-// that says nothing about Release if the code there is different.
+// This file must compile to the same code in Checked and Release builds. Only Checked and Debug builds check the registers at
+// run time, and that says nothing about Release if the code there is different.
 // Asserts would make it different. An assert is a call, and compilers do not vectorize a loop that has calls.
 // Thus Checked builds have no asserts here, unless they are enabled below. Debug builds are not optimized and keep the asserts.
 //#define SATORI_ESCAPE_ASSERTS
@@ -148,8 +148,10 @@ inline void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, Satori
 //    This is why the stores in SetEscaped and SetEscapedExtent are volatile, the compiler may turn ordinary stores
 //    into a call to memset.
 //
-// This is not checked at build time. In Checked and Debug builds the barriers call a stub that checks the registers
-// at run time. (see InitializeEscapeStub)
+// What checks this:
+//  - With MSVC the build fails if the code here does not follow these rules, see SatoriEscapeCheck.py.
+//    (or if it calls an inline function instead of inlining it, see INLINE_ALL_CALLS)
+//  - In Checked and Debug builds the barriers call a stub that checks the registers at run time, see InitializeEscapeStub.
 extern "C" INLINE_ALL_CALLS void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
 {
     SatoriRegion::EscapeFn(dst, src, region);
