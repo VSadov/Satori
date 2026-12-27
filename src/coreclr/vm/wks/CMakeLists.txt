@@ -34,6 +34,8 @@ if (MSVC)
         COMPILE_OPTIONS "$<$<CONFIG:Release>:/GL->")
 endif()
 
+set_satori_escape_properties()
+
 add_dependencies(cee_wks_core eventing_headers)
 add_dependencies(cee_wks eventing_headers)
 add_dependencies(cee_wks_mergeable eventing_headers)

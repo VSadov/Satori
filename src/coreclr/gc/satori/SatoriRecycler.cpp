@@ -3388,7 +3388,7 @@ void SatoriRecycler::MarkDemoted(SatoriRegion* curRegion, MarkContext* markConte
         SatoriWorkChunk* gen2Objects = curRegion->DemotedObjects();
         while (gen2Objects)
         {
-            for (int i = 0; i < gen2Objects->Count(); i++)
+            for (size_t i = 0; i < gen2Objects->Count(); i++)
             {
                 SatoriObject* o = gen2Objects->Item(i);
                 // demotion put these in a gen1 region, so they may already be marked

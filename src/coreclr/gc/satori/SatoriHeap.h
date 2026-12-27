@@ -122,6 +122,12 @@ public:
         return s_pageByteMap[mapIndex] != 0;
     }
 
+    // The runtime uses IsInHeap too, and when the GC is standalone, the runtime has its own copy of s_pageByteMap.
+    static void SetPageByteMap(int8_t* pageByteMap)
+    {
+        s_pageByteMap = pageByteMap;
+    }
+
     SatoriRegion* RegionForAddressChecked(size_t address);
 
     // A large page occupies several consecutive map entries, we visit it only at its first entry.

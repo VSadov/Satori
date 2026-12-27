@@ -602,41 +602,11 @@ ALTERNATE_ENTRY RhpAssignRefAVLocation
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards)        // source is already escaped.
 
-        // because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        // x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        // being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        // also save q0, in case it is used for stack clearing.
-        // Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        // mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                 // EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards)
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards)
+        ldr     x12, [x16, #8]
+        br      x12
 LEAF_END RhpAssignRefArm64, _TEXT
 
 // Same as RhpAssignRefArm64, but with standard ABI.
@@ -816,19 +786,17 @@ LEAF_ENTRY RhpCheckedLockCmpXchg
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_Cmp_Xchg)        // source is already escaped.
 
-        // we need to preserve our parameters x0, x1, x2 and x30.
-        // x29 is callee-saved, so EscapeFn preserves it for us.
+        // this helper has the standard ABI, thus no need for SatoriEscapeStub.
+        // save only what we use after the call.
+        stp     x30, x0, [sp, #-32]!
+        stp     x1,  x2, [sp, #16]
 
-        stp     x30, x0, [sp, -16 * 2]!
-        stp     x1,  x2, [sp, 16 * 1]
+        // void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        mov     x2, x16
+        bl      C_FUNC(SatoriEscapeWorker)
 
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                // EscapeFn address
-        blr  x12
-
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 2
+        ldp     x1,  x2, [sp, #16]
+        ldp     x30, x0, [sp], #32
 
         // x10 should be not 0 to indicate that can`t skip cards.
         mov     x10,#1
@@ -1020,17 +988,17 @@ LEAF_ENTRY RhpCheckedXchg, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_Xchg)        // source is already escaped.
 
-        // we need to preserve our parameters x0, x1 and x29/x30
-        stp     x29,x30, [sp, -16 * 2]!
-        stp     x0, x1,  [sp, 16 * 1]
+        // this helper has the standard ABI, thus no need for SatoriEscapeStub.
+        // save only what we use after the call.
+        stp     x30, x0, [sp, #-32]!
+        str     x1,  [sp, #16]
 
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                // EscapeFn address
-        blr  x12
+        // void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
+        mov     x2, x16
+        bl      C_FUNC(SatoriEscapeWorker)
 
-        ldp     x0, x1,  [sp, 16 * 1]
-        ldp     x29,x30, [sp], 16 * 2
+        ldr     x1,  [sp, #16]
+        ldp     x30, x0, [sp], #32
 
         mov     x10, #1
         and     x16,  x1, #0xFFFFFFFFFFE00000   // source region

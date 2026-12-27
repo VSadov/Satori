@@ -25,6 +25,7 @@ set(GC_SOURCES
   satori/SatoriHeap.cpp
   satori/SatoriPage.cpp
   satori/SatoriRegion.cpp
+  satori/SatoriEscape.cpp
   satori/SatoriObject.cpp
   satori/SatoriRegionQueue.cpp
   satori/SatoriAllocator.cpp
@@ -55,6 +56,30 @@ endif()
 
 if (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
   add_subdirectory(vxsort)
+
+  set_satori_escape_properties()
+
+  # The part of SatoriEscape.cpp that is in assembly. An object library, so that clrgc and clrgcexp share it.
+  # Cross components do not use it, and may not have an assembler for the target.
+  if (NOT CLR_CROSS_COMPONENTS_BUILD)
+    if (CLR_CMAKE_TARGET_WIN32)
+      convert_to_absolute_path(SATORI_ASM_SOURCES satori/${ARCH_SOURCES_DIR}/SatoriEscapeStub.asm)
+      if (CLR_CMAKE_HOST_ARCH_ARM64)
+        preprocess_files(SATORI_ASM_SOURCES ${SATORI_ASM_SOURCES})
+      elseif (CMAKE_GENERATOR MATCHES "Visual Studio")
+        # MASM does not get the definitions of a target that has only assembly files.
+        set_source_files_properties(${SATORI_ASM_SOURCES} PROPERTIES COMPILE_DEFINITIONS $<$<OR:$<CONFIG:Debug>,$<CONFIG:Checked>>:_DEBUG>)
+      endif()
+    else()
+      set(SATORI_ASM_SOURCES satori/${ARCH_SOURCES_DIR}/SatoriEscapeStub.S)
+    endif()
+
+    add_library(gc_satori_asm OBJECT ${SATORI_ASM_SOURCES})
+    if (CLR_CMAKE_HOST_UNIX)
+      # unixasmmacros.inc
+      target_include_directories(gc_satori_asm PRIVATE ${CLR_DIR}/pal/inc)
+    endif()
+  endif()
 endif (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
 
 if (CLR_CMAKE_TARGET_WIN32)
@@ -138,6 +163,9 @@ if(CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
     list(APPEND GC_LINK_LIBRARIES
         gc_vxsort
     )
+    if(TARGET gc_satori_asm)
+        list(APPEND GC_LINK_LIBRARIES gc_satori_asm)
+    endif()
 endif(CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
 
 
@@ -198,6 +226,7 @@ if(FEATURE_STANDALONE_GC)
       target_link_libraries(clrgcexp PRIVATE gcexp_dll_svr_descriptor)
     endif()
     target_compile_definitions(clrgcexp PRIVATE -DUSE_REGIONS)
+    check_satori_escape_code(clrgcexp clrgcexp)
     install_clr(TARGETS clrgcexp DESTINATIONS . COMPONENT runtime)
   endif (BUILD_EXP_GC)
 
@@ -221,6 +250,7 @@ if(FEATURE_STANDALONE_GC)
   if(FEATURE_SVR_GC)
     target_link_libraries(clrgc PRIVATE gc_dll_svr_descriptor)
   endif()
+  check_satori_escape_code(clrgc clrgc)
   install_clr(TARGETS clrgc DESTINATIONS . COMPONENT runtime)
 
   add_definitions(-DBUILD_AS_STANDALONE)

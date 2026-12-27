@@ -35,6 +35,10 @@ extern bool g_gcHeapHardLimitInfoSpecified;
 #include <generatedumpflags.h>
 #include "gcrefmap.h"
 
+#ifdef FEATURE_SATORI_GC
+#include "../gc/satori/SatoriObject.inl"
+#endif // FEATURE_SATORI_GC
+
 void GCToEEInterface::SuspendEE(SUSPEND_REASON reason)
 {
     WRAPPER_NO_CONTRACT;
@@ -1208,6 +1212,11 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
         assert(g_card_bundle_table == nullptr);
         g_card_bundle_table = args->card_bundle_table;
 #endif
+
+#ifdef FEATURE_SATORI_GC
+        // A standalone GC cannot set the copy that belongs to the runtime.
+        SatoriHeap::SetPageByteMap((int8_t*)args->card_bundle_table);
+#endif // FEATURE_SATORI_GC
 
         g_lowest_address = args->lowest_address;
         g_highest_address = args->highest_address;

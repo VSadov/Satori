@@ -183,6 +183,66 @@ if ((NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI) OR CLR_CROSS_CO
   add_subdirectory(tools/aot/jitinterface)
 endif ()
 
+#-------------------------------------
+# Compile options of the Satori code that runs in the write barriers
+#-------------------------------------
+# SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers. MSVC has no option for that, we can only check its
+# code, see check_satori_escape_code.
+# Every directory that builds the file must call this, since the properties of a source file apply to one directory.
+function(set_satori_escape_properties)
+  if(CLR_CMAKE_HOST_UNIX)
+    if(CLR_CMAKE_HOST_ARCH_AMD64 OR CLR_CMAKE_HOST_ARCH_ARM64)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # The options that disable the registers would also disable types that <math.h> may use (_Float16 in macOS SDKs,
+        # NEON types in glibc). This one only keeps the compiler from using the registers when the code does not ask for it.
+        set(NO_VECTOR_REGISTERS -mno-implicit-float)
+      elseif(CLR_CMAKE_HOST_ARCH_AMD64)
+        # GCC does not have -mno-implicit-float.
+        set(NO_VECTOR_REGISTERS -mno-sse)
+      else()
+        set(NO_VECTOR_REGISTERS -mgeneral-regs-only)
+      endif()
+    endif()
+
+    # A precompiled header can be used only with the options that it was compiled with.
+    set_source_files_properties(${CLR_DIR}/gc/satori/SatoriEscape.cpp PROPERTIES
+      SKIP_PRECOMPILE_HEADERS ON
+      COMPILE_OPTIONS "${NO_VECTOR_REGISTERS}")
+  elseif(MSVC)
+    # With /GL the linker generates the code, and there is nothing in the object file to check.
+    set_source_files_properties(${CLR_DIR}/gc/satori/SatoriEscape.cpp PROPERTIES
+      COMPILE_OPTIONS "$<$<CONFIG:Release>:/GL->")
+  endif()
+endfunction()
+
+# Every architecture has its own script for the check, next to its SatoriEscapeStub.
+# NB: not inside of the function, since NativeAOT turns ARCH_SOURCES_DIR into an absolute path.
+set(SATORI_ESCAPE_CHECK ${CLR_DIR}/gc/satori/${ARCH_SOURCES_DIR}/SatoriEscapeCheck.py)
+
+# Before targetName is linked, checks that the code of SatoriEscape.cpp does not use vector registers and does not call
+# anything that may use them. objectTargetName is the target that compiles the file, which may be the same target.
+function(check_satori_escape_code targetName objectTargetName)
+  # With sanitizers every memory access is a call, so the check would always fail.
+  if(CLR_CMAKE_ENABLE_SANITIZERS OR NOT (CLR_CMAKE_HOST_ARCH_AMD64 OR CLR_CMAKE_HOST_ARCH_ARM64))
+    return()
+  endif()
+
+  if(MSVC)
+    set(DISASSEMBLER ${CMAKE_LINKER})
+  elseif(CMAKE_OBJDUMP)
+    set(DISASSEMBLER ${CMAKE_OBJDUMP})
+  else()
+    message(WARNING "objdump is not found, the code of SatoriEscape.cpp in ${targetName} will not be checked.")
+    return()
+  endif()
+
+  include(FindPython)
+  add_custom_command(TARGET ${targetName} PRE_LINK
+    COMMAND ${Python_EXECUTABLE} ${SATORI_ESCAPE_CHECK} ${DISASSEMBLER} $<CONFIG>
+      "$<FILTER:$<TARGET_OBJECTS:${objectTargetName}>,INCLUDE,SatoriEscape\\.(cpp\\.)?o(bj)?$>"
+    VERBATIM)
+endfunction()
+
 if(NOT CLR_CROSS_COMPONENTS_BUILD)
   if(NOT CLR_CMAKE_HOST_ARCH_WASM)
     add_subdirectory(nativeaot)
