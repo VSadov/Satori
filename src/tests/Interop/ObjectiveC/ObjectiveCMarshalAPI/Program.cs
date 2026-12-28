@@ -326,12 +326,16 @@ namespace ObjectiveCMarshalAPI
 
         static bool s_finallyExecuted;
 
+        // Keep a managed frame between the throw site and the reverse P/Invoke entry point.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void ThrowIntException(int value) => throw new IntException(value);
+
         [UnmanagedCallersOnly]
         static void UCO_ThrowIntException(int a)
         {
             try
             {
-                throw new IntException(a);
+                ThrowIntException(a);
             }
             finally
             {
@@ -358,7 +362,7 @@ namespace ObjectiveCMarshalAPI
         {
             try
             {
-                throw new IntException(a);
+                ThrowIntException(a);
             }
             finally
             {

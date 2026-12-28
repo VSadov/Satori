@@ -768,8 +768,8 @@ LOCAL_LABEL(Propagate_DonePopping):
         ldr         x0, [sp, #rsp_offset_x0]                    // callback context
         ldr         x1, [sp, #rsp_offset_x1]                    // callback
         ldr         x2, [sp, #rsp_offset_x2]                    // REGDISPLAY*
-        ldr         x3, [x2, #OFFSETOF__REGDISPLAY__pLR]        // x3 <- &resume LR value
-        ldr         lr, [x3]
+        // Use the native caller's IP as the return address: compact unwinding leaves pLR stale.
+        ldr         lr, [x2, #OFFSETOF__REGDISPLAY__IP]
         ldr         x3, [x2, #OFFSETOF__REGDISPLAY__SP]         // x3 <- resume SP value
         mov         sp, x3
         br          x1
